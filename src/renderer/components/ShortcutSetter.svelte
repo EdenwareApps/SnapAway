@@ -566,22 +566,9 @@ import { createEventDispatcher, onMount } from 'svelte';
         id="show-titlebar-overlay"
         name="show-titlebar-overlay"
         type="checkbox"
-        checked={config.showTitlebarOverlay !== false}
+        checked={config.showTitlebarOverlay === true}
         on:change={(e) => {
           config.showTitlebarOverlay = e.target.checked;
-          dispatch('change');
-        }}
-      />
-    </div>
-    <div class="shortcut-container">
-      <label for="show-reveal-hints">{lang.SHOW_REVEAL_HINTS || 'Show reveal hints'}:</label>
-      <input
-        id="show-reveal-hints"
-        name="show-reveal-hints"
-        type="checkbox"
-        checked={!config.revealHintDismissedForever}
-        on:change={(e) => {
-          config = { ...config, revealHintDismissedForever: !e.target.checked };
           dispatch('change');
         }}
       />
@@ -740,6 +727,20 @@ import { createEventDispatcher, onMount } from 'svelte';
       {#if !isPro}
         <span class="pro-indicator" on:click={() => showProModalFeature('muteWindows', lang.MUTE_WINDOWS || 'Mute windows when hidden')} on:keydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showProModalFeature('muteWindows', lang.MUTE_WINDOWS || 'Mute windows when hidden'); } }} role="button" tabindex="0" title={lang.PRO_FEATURE}><i class="fas fa-star" aria-hidden="true"></i>&nbsp;{lang.PRO_FEATURE}</span>
       {/if}
+    </div>
+    <div class="shortcut-container">
+      <label for="hide-hidden-explorer">{lang.HIDE_HIDDEN_FOLDERS || 'Hide Explorer windows on hidden folders'}:</label>
+      <input
+        id="hide-hidden-explorer"
+        name="hide-hidden-explorer"
+        type="checkbox"
+        checked={config.hideHiddenExplorerWindows !== false}
+        on:change={(e) => {
+          config.hideHiddenExplorerWindows = e.target.checked;
+          dispatch('change');
+        }}
+      />
+      <span class="setting-description">{lang.HIDE_HIDDEN_FOLDERS_DESC || 'Also hides File Explorer windows whose open folder (or a parent folder) is hidden'}</span>
     </div>
     <div class="shortcut-container">
       <label for="cloak-enabled">{lang.CLOAKING_LABEL || 'Cloaking'}:</label>

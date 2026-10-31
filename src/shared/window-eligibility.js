@@ -95,6 +95,18 @@ const PROCESS_HELPER_CLASSES = new Set([
   'base_powermessagewindow'      // powrprof message window (0x0, no-activate)
 ])
 
+// wxWidgets (FileZilla, Code::Blocks, Audacity...) creates one helper window per
+// process for timers and display-change broadcasts — `wxTimerHiddenWindow` and
+// `wxDisplayHiddenWindow` — plus `wxSocketHiddenWindow` / `wxTLWHiddenWindow` on
+// demand. They are top-level, unowned, WS_VISIBLE, 136x39 at the screen's
+// top-left corner and have a real area, so every structural check lets them
+// through while the app's own maximized window keeps them covered. Hiding them
+// and restoring them later raises them ABOVE that window, mapping two small
+// blank frames next to the app (FileZilla report). A class whose own name ends
+// in "HiddenWindow" is a helper by its author's definition — never a target,
+// whatever the toolkit that created it.
+const HIDDEN_WINDOW_CLASS_SUFFIX = 'hiddenwindow'
+
 const ALL_CLASSES = new Set([
   ...SYSTEM_CLASSES,
   ...SHELL_CLASSES,
@@ -120,6 +132,7 @@ function getWindowClassCategory(className) {
   if (IME_CLASSES.has(key)) return 'ime'
   if (AUXILIARY_OVERLAY_CLASSES.has(key)) return 'auxiliary-overlay'
   if (PROCESS_HELPER_CLASSES.has(key)) return 'process-helper'
+  if (key.endsWith(HIDDEN_WINDOW_CLASS_SUFFIX)) return 'process-helper'
   return null
 }
 

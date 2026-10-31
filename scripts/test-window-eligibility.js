@@ -94,6 +94,25 @@ check('the real Chromium app window class stays eligible', () => {
   }
 })
 
+// Evidence (FileZilla, live): each process owns a `wxTimerHiddenWindow` and a
+// `wxDisplayHiddenWindow` — top-level, unowned, WS_VISIBLE, 136x39 at (2,0) and
+// (0,0), covered by the maximized main window. Hiding and restoring them mapped
+// two small blank frames on top of FileZilla.
+check('toolkit helper windows named *HiddenWindow are rejected', () => {
+  for (const cls of ['wxTimerHiddenWindow', 'wxDisplayHiddenWindow', 'wxSocketHiddenWindow', 'wxTLWHiddenWindow', 'SomeVendorHiddenWindow']) {
+    const r = evaluateWindowEligibility(makeApi({ getClassName: () => cls }), 1)
+    assert.strictEqual(r.eligible, false, `${cls} must be rejected`)
+    assert.strictEqual(r.code, CODES.CLASS_PROCESS_HELPER, `${cls} code`)
+    assert.strictEqual(r.classCategory, 'process-helper', `${cls} category`)
+  }
+})
+
+check('the wxWidgets real app window class stays eligible', () => {
+  for (const cls of ['wxWindowNR', 'wxWindowClassNR']) {
+    assert.strictEqual(evaluateWindowEligibility(makeApi({ getClassName: () => cls }), 1).eligible, true, `${cls} must stay eligible`)
+  }
+})
+
 check('class match is case-insensitive / trimmed', () => {
   assert.ok(isBlockedWindowClass('SHELL_TRAYWND'))
   assert.ok(isBlockedWindowClass('  Shell_TrayWnd  '))

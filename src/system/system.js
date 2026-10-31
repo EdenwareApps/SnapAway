@@ -3,6 +3,7 @@ const config = require('../config/config.js');
 const xsystem = require('../x-system/win32-support.js');
 const { evaluateWindowEligibility, isBlockedWindowClass, describeWindow, isWindowDiagnosticsEnabled } = require('../shared/window-eligibility');
 const { createTransitionTrace, markTransitionStep, markTransitionWindow, logTransitionTrace } = require('../shared/window-transition-trace');
+const { collectHiddenExplorerWindowKeys, normalizeHwndKey } = require('../shared/hidden-explorer');
 const { EventEmitter } = require('events');
 const { Worker } = require('worker_threads');
 const os = require('os');
@@ -812,13 +813,39 @@ function getExecutableFromHwnd(hwndStr) {
 	return executable;
 }
 
-async function iterateWindows(callback, hwndOnly = false, skipHiddenWindows = false) {
+// Explorer windows opened on a hidden folder (or under a hidden ancestor) must
+// not stay visible when the user hides everything: the window itself reveals the
+// hidden folder. The rule lives in shared/hidden-explorer.js; here we only feed
+// it from the native shell enumeration and the Win32 attribute lookup.
+function collectHiddenExplorerHwndKeys() {
+	if (config.hideHiddenExplorerWindows === false) return new Set();
+	try {
+		if (typeof processManager.getExplorerFolders !== 'function') return new Set();
+		const folders = processManager.getExplorerFolders();
+		if (!Array.isArray(folders) || folders.length === 0) return new Set();
+		const isHiddenPath = (folderPath) => processManager.isHiddenPath(folderPath) === true;
+		return collectHiddenExplorerWindowKeys(folders, isHiddenPath);
+	} catch (error) {
+		console.warn('[SYSTEM] Failed to resolve Explorer folders on hidden paths:', error && error.message ? error.message : error);
+		return new Set();
+	}
+}
+
+// options.extraHwnds: Set of normalized HWND keys collected outside the filters
+// (see collectHiddenExplorerHwndKeys). They are delivered to the callback but,
+// unlike filter matches, they never re-bind a persisted filter.
+async function iterateWindows(callback, hwndOnly = false, skipHiddenWindows = false, options = {}) {
 	const windows = await list(false, skipHiddenWindows);
 	// Reuse the executables already resolved by list() to build the per-process
 	// window counts without enumerating or opening processes again.
 	const windowCounts = buildExecutableWindowCounts(windows);
+	const extraHwnds = options && options.extraHwnds instanceof Set ? options.extraHwnds : null;
 	windows.forEach(win => {
 		const hwndStr = win.hwnd; // Already a string
+		if (extraHwnds && !hwndOnly && extraHwnds.has(normalizeHwndKey(hwndStr))) {
+			callback(win);
+			return;
+		}
 		getAllSelectionFilters().some(filter => {
 			if (hwndOnly && hwndStr != filter.hwnd) {
 				return false;
@@ -1023,6 +1050,12 @@ async function hideWindows(trace = null) {
 	const mutedPids = new Set(); // dedup: mutar 1x por processo, não por janela
 	const zOrderSnapshot = captureZOrderSnapshot();
 	markTransitionStep(trace, 'snapshot');
+	// Explorer windows abertas em pastas ocultas entram no mesmo passe: deixá-las
+	// visíveis exporia justamente a pasta que o usuário escondeu.
+	const extraHwnds = collectHiddenExplorerHwndKeys();
+	if (extraHwnds.size > 0) {
+		console.log(`[SYSTEM] hideWindows: ${extraHwnds.size} Explorer window(s) on hidden folders will be hidden too`);
+	}
 	await iterateWindows(async (win) => {
 		const processInfo = processManager.getWindowThreadProcessId(win.hwnd);
 		console.log(`[AUDIO] Processing window: ${win.process} (HWND: ${win.hwnd}, PID: ${processInfo ? processInfo.processId : 'unknown'})`);
@@ -1083,7 +1116,7 @@ async function hideWindows(trace = null) {
 		} else {
 			markTransitionWindow(trace, win.hwnd, win.process, 'already-hidden');
 		}
-	}, false, true);
+	}, false, true, { extraHwnds });
 	markTransitionStep(trace, 'sw-hide-done');
 	const ret = await externalShowWindow(queue, false);
 	markTransitionStep(trace, 'hung-queue-done');

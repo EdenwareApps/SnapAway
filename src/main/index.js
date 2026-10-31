@@ -1,4 +1,4 @@
-﻿const { app, BrowserWindow, dialog, globalShortcut, ipcMain, session, shell, Menu, Tray, screen, protocol, nativeImage, nativeTheme, Notification } = require('electron');
+﻿const { app, BrowserWindow, dialog, globalShortcut, ipcMain, session, shell, Menu, Tray, screen, protocol, nativeImage, nativeTheme } = require('electron');
 // koffi is a production dependency (window enumeration uses it too).
 // Wrapped in try/catch only for resilience in edge cases.
 let koffi = null;
@@ -450,6 +450,102 @@ function readIapTraceTail(maxLines = IAP_TRACE_MAX_LINES) {
     }
 }
 
+// --- Diagnóstico e recuperação de crash do renderer -----------------------
+// `render-process-gone` entrega apenas reason/exitCode — e o renderer morre com
+// exitCode -1 tanto por bug de código quanto por exaustão de memória. Guardamos
+// um retrato periódico do consumo do app (e da RAM livre do sistema) para que o
+// próximo crash no log diga de qual dos dois casos se trata.
+const CRASH_MEMORY_SNAPSHOT_MS = 30 * 1000;
+const RENDERER_RECOVERY_WINDOW_MS = 5 * 60 * 1000;
+const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
+const RENDERER_RECOVERY_DELAY_MS = 400;
+const RENDERER_RECOVERY_REASONS = new Set(['crashed', 'oom']);
+let lastMemorySnapshot = null;
+let rendererRecoveryAttempts = [];
+
+function captureMemorySnapshot(source = 'timer') {
+    if (!app.isReady()) return null;
+    try {
+        const totals = app.getAppMetrics().reduce((acc, metric) => {
+            const mem = metric.memory || {};
+            const workingSetMB = (mem.workingSetSize || 0) / 1024;
+            // No Electron, renderer de BrowserWindow aparece como `Tab` (nomes do
+            // Chromium); `Renderer` só existe em versões mais novas.
+            const type = metric.type || 'Unknown';
+            acc.processes += 1;
+            acc.workingSetMB += workingSetMB;
+            acc.privateMB += (mem.privateBytes || 0) / 1024;
+            acc.byType[type] = (acc.byType[type] || 0) + workingSetMB;
+            return acc;
+        }, { processes: 0, workingSetMB: 0, privateMB: 0, byType: {} });
+
+        const rendererWorkingSetMB = (totals.byType.Tab || 0) + (totals.byType.Renderer || 0);
+
+        lastMemorySnapshot = {
+            at: new Date().toISOString(),
+            source,
+            processes: totals.processes,
+            appWorkingSetMB: Math.round(totals.workingSetMB),
+            appPrivateMB: Math.round(totals.privateMB),
+            rendererWorkingSetMB: Math.round(rendererWorkingSetMB),
+            gpuWorkingSetMB: Math.round(totals.byType.GPU || 0),
+            processTypes: Object.keys(totals.byType).sort(),
+            systemFreeMB: Math.round(os.freemem() / (1024 * 1024)),
+            systemTotalMB: Math.round(os.totalmem() / (1024 * 1024))
+        };
+    } catch (error) {
+        lastMemorySnapshot = {
+            at: new Date().toISOString(),
+            source,
+            error: error && error.message ? error.message : String(error)
+        };
+    }
+    return lastMemorySnapshot;
+}
+
+function getCrashDiagnostics(details) {
+    return Object.assign({}, details || {}, {
+        uiMode: global.uiMode,
+        currentState: global.currentState,
+        filterCount: config && Array.isArray(config.filters) ? config.filters.length : 0,
+        hiddenWindowCount: config && Array.isArray(config.hiddenWindows) ? config.hiddenWindows.length : 0,
+        memory: lastMemorySnapshot
+    });
+}
+
+// Recarrega a página quando o renderer morre de verdade: sem isso a janela fica
+// em branco até o usuário reabrir o app. O limite por janela de tempo evita
+// entrar em loop de reload quando o crash é determinístico.
+function recoverRenderer(webContents, details) {
+    if (app.isQuiting) return;
+    if (!details || !RENDERER_RECOVERY_REASONS.has(details.reason)) return;
+
+    const target = webContents && !webContents.isDestroyed() ? webContents : null;
+    if (!target) return;
+
+    const now = Date.now();
+    rendererRecoveryAttempts = rendererRecoveryAttempts.filter(at => now - at < RENDERER_RECOVERY_WINDOW_MS);
+
+    if (rendererRecoveryAttempts.length >= RENDERER_RECOVERY_MAX_ATTEMPTS) {
+        console.error('[MAIN] Renderer crash loop detected, giving up on reload');
+        appendIapTrace('app.renderer-recovery.gave-up', { attempts: rendererRecoveryAttempts.length, reason: details.reason });
+        return;
+    }
+
+    rendererRecoveryAttempts.push(now);
+    const attempt = rendererRecoveryAttempts.length;
+    console.warn(`[MAIN] Reloading renderer after crash (attempt ${attempt}/${RENDERER_RECOVERY_MAX_ATTEMPTS})`);
+    appendIapTrace('app.renderer-recovery.reload', { attempt, reason: details.reason });
+
+    setTimeout(() => {
+        try {
+            if (!target.isDestroyed()) target.reload();
+        } catch (error) {
+            console.error('[MAIN] Renderer recovery reload failed:', error && error.message ? error.message : error);
+        }
+    }, RENDERER_RECOVERY_DELAY_MS);
+}
+
 function getHelperCandidates() {
     const candidates = [];
     if (process.resourcesPath) {
@@ -858,6 +954,7 @@ function shouldShowFloatingButton() {
 
 function canAutoFloatOnBlur() {
     if (autoFloatPaused) return false;
+    if (onboardingActive) return false;
     if (!shouldShowFloatingButton()) return false;
     if (!config.filters || config.filters.length === 0) return false;
     if (global.currentState === 'hide') return false;
@@ -1252,6 +1349,9 @@ let previousWindowState = 'show';
 let uiModeBeforeHide = null;
 let autoFloatBlurTimer = null;
 let autoFloatPaused = false;
+// O wizard de onboarding ocupa a janela inteira: se ela virar o botão flutuante
+// no meio de um passo, o usuário perde o wizard (ver 'set-onboarding-active').
+let onboardingActive = false;
 let mainWindowSize = { width: 640, height: 550 }; // Tamanho padrão da janela principal
 let mainWindowPosition = { x: 100, y: 100 }; // Posição padrão da janela principal // Rastreia o estado anterior da janela
 let lastNormalWindowBounds = null; // Guarda o tamanho/posição antes da maximização para restaurar corretamente
@@ -2288,7 +2388,8 @@ async function handleOverlayClick(hwndStr) {
 
 function startTitlebarOverlay() {
     if (process.platform !== 'win32') return
-    if (config.showTitlebarOverlay === false) {
+    // Opt-in explícito: o padrão é desligado, então só uma config `true` liga.
+    if (config.showTitlebarOverlay !== true) {
         console.log('[OVERLAY] disabled by config')
         return
     }
@@ -2450,10 +2551,11 @@ function createWindow() {
     });
 
     window.webContents.on('render-process-gone', (event, details) => {
-        console.error('[MAIN] render-process-gone:', details);
-        appendIapTrace('window.render-process-gone', details || null);
+        const payload = getCrashDiagnostics(details);
+        console.error('[MAIN] render-process-gone:', payload);
+        appendIapTrace('window.render-process-gone', payload);
         if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
-            telemetry.captureTelemetryEvent('window.render-process-gone', details || null);
+            telemetry.captureTelemetryEvent('window.render-process-gone', payload);
         }
     });
 
@@ -2474,6 +2576,20 @@ function createWindow() {
 
             // Persist the current hide/show state so startup reflects actual last state
             config.lastState = global.currentState;
+
+            // Sem nenhuma janela configurada o botão flutuante não é criado, então
+            // fechar a janela deixaria o SnapAway inacessível. Mantém aberto e
+            // explica em vez de sumir (auto-hide) sem ter o que ocultar.
+            if (!config.filters || config.filters.length === 0) {
+                console.log('[MAIN] Window close ignored: no windows configured yet');
+                if (window && !window.isDestroyed()) {
+                    if (window.isMinimized()) window.restore();
+                    if (!window.isVisible()) window.show();
+                    window.focus();
+                    showToastInMainWindow(lang.TOAST_NO_TARGET || 'No window selected yet — choose one in the list.');
+                }
+                return;
+            }
 
             // Sempre trocar para float-mode quando a janela for fechada no modo principal
             if (global.uiMode === 'main') {
@@ -2524,8 +2640,11 @@ function createWindow() {
         console.log('  - isMinimized():', window.isMinimized());
         console.log('  - isVisible():', window.isVisible());
 
-        // Se está no modo principal, sempre ir para float-mode ao minimizar
-        if (global.uiMode === 'main') {
+        if (!config.filters || config.filters.length === 0) {
+            // Sem janelas configuradas não existe botão flutuante para reabrir a
+            // janela depois: minimizar deve continuar apenas minimizado.
+            console.log('[MAIN] Window minimized but no windows configured yet: staying minimized (no auto-hide)');
+        } else if (global.uiMode === 'main') {
             console.log('[MAIN] Window minimized in main mode, switching to floating mode');
             toggleUIMode('float', 'minimize');
         } else {
@@ -2899,7 +3018,6 @@ function createWindow() {
 
 async function updateConfig(newConfig) {
     const previousLanguage = config.language;
-    const previousRevealHintDismissedForever = !!config.revealHintDismissedForever;
     const previousHideTrayWhenHidden = config.hideTrayWhenHidden;
     const languageChanged = newConfig?.language && newConfig.language !== previousLanguage;
     if (newConfig && Object.prototype.hasOwnProperty.call(newConfig, 'showEmergencyButton')) {
@@ -2918,12 +3036,6 @@ async function updateConfig(newConfig) {
         syncTrayVisibility();
     }
 
-    if (!previousRevealHintDismissedForever && !!config.revealHintDismissedForever) {
-        captureOnboardingTelemetry('onboarding.reveal-hint.dismissed', {
-            source: 'settings',
-            floatingButtonMode: getFloatingButtonMode()
-        });
-    }
     system.updateConfig(config);
 
     globalShortcut.unregisterAll();
@@ -2949,10 +3061,10 @@ async function updateConfig(newConfig) {
     // Handle titlebar overlay toggle
     if (newConfig && Object.prototype.hasOwnProperty.call(newConfig, 'showTitlebarOverlay')) {
         console.log('[OVERLAY] config change → showTitlebarOverlay =', config.showTitlebarOverlay, '| manager =', !!titlebarOverlayManager);
-        if (config.showTitlebarOverlay === false && titlebarOverlayManager) {
+        if (config.showTitlebarOverlay !== true && titlebarOverlayManager) {
             stopTitlebarOverlay();
             console.log('[OVERLAY] stopped by config change');
-        } else if (config.showTitlebarOverlay !== false && !titlebarOverlayManager) {
+        } else if (config.showTitlebarOverlay === true && !titlebarOverlayManager) {
             console.log('[OVERLAY] re-enabling overlay via config change');
             startTitlebarOverlay();
             console.log('[OVERLAY] started by config change (manager now:', !!titlebarOverlayManager + ')');
@@ -3203,6 +3315,25 @@ ipcMain.on('resume-auto-float', () => {
     console.log('[MAIN] Auto-float resumed');
 });
 
+// O wizard de onboarding nunca pode ser trocado pelo botão flutuante: a janela
+// perde o foco no passo 1 (o usuário vai abrir o app-alvo) e, com o primeiro
+// filtro já criado, o auto-float de 5 s fechava o wizard sozinho.
+ipcMain.on('set-onboarding-active', (event, active) => {
+    const nextActive = active === true;
+    if (nextActive === onboardingActive) return;
+    onboardingActive = nextActive;
+    if (onboardingActive) {
+        if (autoFloatBlurTimer) {
+            clearTimeout(autoFloatBlurTimer);
+            autoFloatBlurTimer = null;
+        }
+        console.log('[MAIN] Auto-float paused (onboarding open)');
+        return;
+    }
+    console.log('[MAIN] Auto-float resumed (onboarding closed)');
+    refreshAutoFloatBlurTimer('onboarding-closed');
+});
+
 ipcMain.on('window-mousemove', () => {
     if (!autoFloatBlurTimer) return;
     if (global.window && global.window.isFocused()) {
@@ -3210,65 +3341,6 @@ ipcMain.on('window-mousemove', () => {
     }
     scheduleAutoFloatBlur();
 });
-
-const MAX_REVEAL_HINT_SHOW_COUNT = 3;
-
-function getRevealHintNotificationTitle() {
-    return lang.REVEAL_HINT_NOTIFICATION_TITLE || 'Feito!';
-}
-
-function getRevealHintNotificationBody() {
-    const base = lang.REVEAL_HINT_NOTIFICATION_BODY || 'Press Ctrl+F6 to restore. Disable hints in Options.';
-    // As traduções citam o atalho padrão "Ctrl+F6", mas as teclas são
-    // customizáveis — usa o atalho REAL de mostrar configurado pelo usuário.
-    const showKey = config && config.showKey ? String(config.showKey) : 'Ctrl+F6';
-    if (showKey !== 'Ctrl+F6' && base.indexOf('Ctrl+F6') !== -1) {
-        return base.split('Ctrl+F6').join(showKey);
-    }
-    return base;
-}
-
-function getRevealHintNotificationDisableAction() {
-    return lang.REVEAL_HINT_NOTIFICATION_DISABLE_HINTS || 'Disable hints';
-}
-
-let activeRevealHintNotification = null;
-
-function getRevealHintNotificationCloseAction() {
-    return lang.REVEAL_HINT_NOTIFICATION_CLOSE || 'Close';
-}
-
-function dismissRevealHintNotification() {
-    if (activeRevealHintNotification) {
-        try {
-            activeRevealHintNotification.close();
-        } catch (error) {
-            console.warn('[MAIN] Failed to close active reveal hint notification:', error);
-        }
-        activeRevealHintNotification = null;
-    }
-}
-
-function markRevealHintsLearned(source = 'shortcut') {
-    if (config.revealHintDismissedForever) {
-        return;
-    }
-    dismissRevealHintNotification();
-    config.revealHintDismissedForever = true;
-    updateConfig(config);
-    captureOnboardingTelemetry('onboarding.reveal-hint.learned', {
-        source
-    });
-}
-
-function getRevealHintState() {
-    const shownCount = Number(config.revealHintShownCount || 0);
-    return {
-        shownCount,
-        dismissed: !!config.revealHintDismissedForever,
-        enabled: !config.revealHintDismissedForever && shownCount < MAX_REVEAL_HINT_SHOW_COUNT
-    };
-}
 
 function getRevealMethodForShowSource(source = '') {
     if (source === 'shortcut') return 'keyboard';
@@ -3281,11 +3353,7 @@ function captureOnboardingTelemetry(eventName, details = {}) {
     const payload = Object.assign({
         platform: process.platform,
         storeInstall,
-        floatingButtonMode: getFloatingButtonMode(),
-        onboardingState: {
-            revealHintShownCount: Number(config.revealHintShownCount || 0),
-            revealHintDismissedForever: !!config.revealHintDismissedForever
-        }
+        floatingButtonMode: getFloatingButtonMode()
     }, details);
     telemetry.captureTelemetryEvent(eventName, payload);
 }
@@ -3301,98 +3369,30 @@ ipcMain.on('track-event', (event, payload) => {
     }
 });
 
-function disableRevealHintsFromNotification() {
-    if (config.revealHintDismissedForever) return;
-    config.revealHintDismissedForever = true;
-    updateConfig(config);
-    captureOnboardingTelemetry('onboarding.reveal-hint.dismissed', {
-        source: 'notification'
-    });
-}
-
-function showRevealHintNotification() {
-    try {
-        if (typeof Notification.isSupported === 'function' && !Notification.isSupported()) {
-            console.warn('[MAIN] Reveal hint notification skipped because native notifications are not supported');
-            return;
-        }
-
-        const options = {
-            title: getRevealHintNotificationTitle(),
-            body: getRevealHintNotificationBody(),
-            silent: true
-        };
-
-        if (process.platform === 'win32') {
-            options.actions = [{ type: 'button', text: getRevealHintNotificationDisableAction() }];
-            options.closeButtonText = getRevealHintNotificationCloseAction();
-        }
-
-        const notification = new Notification(options);
-        activeRevealHintNotification = notification;
-
-        if (process.platform === 'win32') {
-            notification.on('action', () => {
-                disableRevealHintsFromNotification();
-            });
-        }
-
-        notification.once('close', () => {
-            if (activeRevealHintNotification === notification) {
-                activeRevealHintNotification = null;
-            }
-        });
-
-        notification.show();
-    } catch (error) {
-        console.warn('[MAIN] Unable to show reveal hint notification:', error);
-    }
-}
-
-function maybeShowRevealHint(source = '') {
-    const revealState = getRevealHintState();
-    if (!revealState.enabled) {
-        return;
-    }
-
-    if (window && window.webContents) {
-        window.webContents.send('show-reveal-hint');
-    }
-    showRevealHintNotification();
-    captureOnboardingTelemetry('onboarding.reveal-hint.shown', {
-        source,
-        hideMode: source
-    });
-}
-
 function captureHideCompleted(source = '') {
     if (!['shortcut', 'floating-button'].includes(source)) {
         return;
     }
 
     // Contador de uso real do recurso central (base para oferta de review).
+    const previousHideUsageCount = Number(config.hideUsageCount || 0);
     if (reviewPrompt && typeof reviewPrompt.recordHideUsage === 'function') {
         reviewPrompt.recordHideUsage();
     }
 
-    const previousCount = Number(config.revealHintShownCount || 0);
-    const nextCount = previousCount + 1;
-    config.revealHintShownCount = nextCount;
     captureOnboardingTelemetry('onboarding.hide.completed', {
         source,
         hideMode: source
     });
 
     // Primeiro uso real do recurso central (marco de ativação/retenção).
-    if (previousCount === 0) {
+    if (previousHideUsageCount === 0) {
         retention.trackRetentionEvent('retention.first_hide', {
             source,
             hideMode: source,
             storeInstall: getStoreInstallContext().isStoreInstall
         });
     }
-
-    maybeShowRevealHint(source);
 }
 
 // ---------------------------------------------------------------------------
@@ -3618,6 +3618,17 @@ const toggleUIMode = (mode, source = '') => {
         (mode === 'float' && (source === 'auth-success' || source === 'floating-button-restore' || source.startsWith('auth') || source === 'force-float-mode'))
     );
 
+    // Sem nenhuma janela-alvo configurada não há nada para ocultar: manter a janela
+    // do SnapAway no modo principal em vez de encolhê-la para o botão flutuante.
+    // Isso fecha todas as entradas de auto-hide (autostart, minimizar, fechar,
+    // perda de foco) em um único ponto. Fontes de "revelar" (auth) nunca ocorrem
+    // nesse estado, porque o hide-state exige pelo menos uma janela configurada.
+    if (mode === 'float' && global.currentState !== 'hide'
+        && (!config.filters || config.filters.length === 0)) {
+        console.log('[MAIN] toggleUIMode: no windows configured, keeping main mode (source: ' + source + ')');
+        return;
+    }
+
     if (mode === global.uiMode && !forceModeAction) {
         console.log('[MAIN] UI mode already in desired state, skipping');
         return;
@@ -3831,12 +3842,6 @@ const shortcutAction = (state, source = '', force = false) => {
 
     // Verifica se a autenticação será necessária
     const shouldAuth = state === 'show' && global.currentState !== 'show' && config.password && force !== true;
-
-    // NOTA (fix 1.1.2): Não chamar markRevealHintsLearned() aqui. Antes, usar o
-    // atalho de "show" (Ctrl+F6) marcava revealHintDismissedForever=true, o que
-    // desmarcava o checkbox "Mostrar dicas de revelação" sem o usuário pedir.
-    // As dicas agora são dispensadas apenas por ação explícita do usuário
-    // (desmarcar o checkbox ou clicar em "Desativar dicas" na notificação).
 
     // Primeiro, executa a funcionalidade show/hide
     toggleShowHide(state, source, force);
@@ -5450,6 +5455,7 @@ app.whenReady().then(async () => {
     // Create the main window immediately so UI can start loading.
     createWindow();
     startTitlebarOverlay();
+    captureMemorySnapshot('boot');
 
     // Analítica de retenção: launch, primeiro launch e marcadores de retorno.
     try {
@@ -6209,6 +6215,12 @@ if (typeof gpuHealthyRunTimer.unref === 'function') {
     gpuHealthyRunTimer.unref();
 }
 
+// Retrato periódico de memória para o payload de `render-process-gone`.
+const memorySnapshotTimer = setInterval(() => captureMemorySnapshot('timer'), CRASH_MEMORY_SNAPSHOT_MS);
+if (typeof memorySnapshotTimer.unref === 'function') {
+    memorySnapshotTimer.unref();
+}
+
 app.on('child-process-gone', (event, details) => {
     if (details && details.type === 'GPU') {
         lastGpuGone = { at: Date.now(), details };
@@ -6232,11 +6244,13 @@ app.on('child-process-gone', (event, details) => {
 });
 
 app.on('render-process-gone', (event, webContents, details) => {
-    console.error('[MAIN] app render-process-gone:', details);
-    appendIapTrace('app.render-process-gone', details || null);
+    const payload = getCrashDiagnostics(details);
+    console.error('[MAIN] app render-process-gone:', payload);
+    appendIapTrace('app.render-process-gone', payload);
     if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
-        telemetry.captureTelemetryEvent('app.render-process-gone', details || null);
+        telemetry.captureTelemetryEvent('app.render-process-gone', payload);
     }
+    recoverRenderer(webContents, details);
 });
 
 app.on('gpu-process-crashed', (event, killed) => {

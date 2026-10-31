@@ -19,7 +19,12 @@
             "libraries": [
               "-luser32.lib",
               "-lkernel32.lib",
-              "-lpsapi.lib"
+              "-lpsapi.lib",
+              "-lole32.lib",
+              "-loleaut32.lib",
+              "-lshlwapi.lib",
+              "-lshell32.lib",
+              "-luuid.lib"
             ]
           }
         ]

@@ -13,5 +13,5 @@
     "reviewPromptLastOfferAt": 0,
     "reviewPromptAskedEver": false,
     "reviewPromptDismissedForever": false,
-    "showTitlebarOverlay": true
+    "showTitlebarOverlay": false
   }

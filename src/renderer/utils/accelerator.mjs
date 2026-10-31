@@ -162,6 +162,23 @@ export function acceleratorKeyLabels(accelerator) {
   return labels;
 }
 
+/**
+ * Marks which cells of KEYBOARD_ROWS must blink. Modifier labels are drawn on
+ * both sides of the keyboard, so only the first occurrence of each label is
+ * marked (the left key): lighting both Ctrl keys next to F6 looks like three
+ * keys must be pressed at once.
+ */
+export function highlightKeyboardKeys(labels) {
+  const pending = new Set((labels || []).filter(Boolean));
+  return KEYBOARD_ROWS.map((row) =>
+    row.map((label) => {
+      const target = pending.has(label);
+      if (target) pending.delete(label);
+      return { label, target };
+    })
+  );
+}
+
 function displayKeyLabel(key) {
   const normalized = normalizeKeyName(key);
   return DISPLAY_LABELS[normalized] || normalized;

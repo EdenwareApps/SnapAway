@@ -184,6 +184,28 @@ class ProcessManagerWrapper {
             return '';
         }
     }
+
+    // Explorer navigation: open folder per window/tab
+    getExplorerFolders() {
+        try {
+            if (typeof this.processManager.getExplorerFolders !== 'function') return [];
+            const folders = this.processManager.getExplorerFolders();
+            return Array.isArray(folders) ? folders : [];
+        } catch (error) {
+            console.error('[PROCESS-ADDON] Error in getExplorerFolders:', error);
+            return [];
+        }
+    }
+
+    isHiddenPath(pathValue) {
+        try {
+            if (typeof this.processManager.isHiddenPath !== 'function') return false;
+            return this.processManager.isHiddenPath(pathValue) === true;
+        } catch (error) {
+            console.error('[PROCESS-ADDON] Error in isHiddenPath:', error);
+            return false;
+        }
+    }
 }
 
 module.exports = ProcessManagerWrapper; 

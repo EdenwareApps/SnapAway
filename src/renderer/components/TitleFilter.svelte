@@ -13,6 +13,32 @@
   let selectedFilter = null;
   let clickTimer = null;
   let showTooltip = false;
+  // Aviso escrito exibido quando "Proteger" é pressionado sem nenhuma janela
+  // adicionada: o shake sozinho não diz o que está faltando.
+  let noTargetNotice = false;
+  let noTargetNoticeTimer = null;
+
+  // Some sozinho quando a primeira janela é adicionada.
+  $: if (config && config.filters && config.filters.length > 0 && noTargetNotice) {
+    clearNoTargetNotice();
+  }
+
+  function showNoTargetNotice() {
+    noTargetNotice = true;
+    if (noTargetNoticeTimer) clearTimeout(noTargetNoticeTimer);
+    noTargetNoticeTimer = setTimeout(() => {
+      noTargetNoticeTimer = null;
+      noTargetNotice = false;
+    }, 6000);
+  }
+
+  function clearNoTargetNotice() {
+    if (noTargetNoticeTimer) {
+      clearTimeout(noTargetNoticeTimer);
+      noTargetNoticeTimer = null;
+    }
+    noTargetNotice = false;
+  }
 
   // Log reativo para verificar mudanças no estado visible
   $: console.log('[TitleFilter] visible state changed to:', visible);
@@ -42,6 +68,7 @@
     return () => {
       window.removeEventListener('maskCharChanged', handleMaskCharChange);
       window.removeEventListener('shake-filters', shakeListener);
+      clearNoTargetNotice();
       // API cleanup not needed for onShakeFilters callback added via preload currently.
     };
   });
@@ -156,13 +183,15 @@
   }
 
   function protect() {
-    // Se não houver filtros adicionados, não entra em hide-state; apenas feedback visual
+    // Se não houver filtros adicionados, não entra em hide-state.
+    // O shake é só o "não deu": a mensagem escrita diz o que falta.
     if (!config.filters || config.filters.length === 0) {
       const filtersEl = document.getElementById('filters');
       if (filtersEl) {
         filtersEl.classList.add('shake');
         setTimeout(() => filtersEl.classList.remove('shake'), 500);
       }
+      showNoTargetNotice();
       return;
     }
 
@@ -264,6 +293,12 @@
         </div>
       {/if}
     </div>
+    {#if noTargetNotice}
+      <p class="no-target-notice" role="status" aria-live="polite">
+        <i class="fas fa-exclamation-circle" aria-hidden="true"></i>
+        <span>{lang.TOAST_NO_TARGET}</span>
+      </p>
+    {/if}
 </div>
 
 <style>
@@ -357,6 +392,23 @@
 
   .no-filters span {
     justify-content: center;
+  }
+
+  .no-target-notice {
+    display: flex;
+    align-items: center;
+    gap: 0.5em;
+    margin: 0.75em 0 0;
+    padding: 0.5em 0.75em;
+    border-radius: 6px;
+    border: 1px solid #e0b23c;
+    background: rgba(224, 178, 60, 0.18);
+    color: var(--main-font-color);
+    line-height: 140%;
+  }
+
+  .no-target-notice i {
+    color: #e0b23c;
   }
 
   .inline-tooltip {

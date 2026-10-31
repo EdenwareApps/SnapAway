@@ -7,7 +7,14 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#define COBJMACROS
 #include <windows.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <shobjidl.h>
+#include <shlguid.h>
+#include <shlwapi.h>
+#include <exdisp.h>
 #include <psapi.h>
 #include <node_api.h>
 #include <stdio.h>
@@ -293,6 +300,203 @@ static napi_value pm_QueryFullProcessImageName(napi_env env, napi_callback_info 
 }
 
 /* ------------------------------------------------------------------ *
+ *  Explorer folders (IShellWindows)                                   *
+ * ------------------------------------------------------------------ */
+
+/*
+ * Resolves the folder path of a single shell window (one tab of an Explorer
+ * window): IWebBrowser2 -> IServiceProvider -> IShellBrowser -> IShellView ->
+ * IFolderView -> IShellFolder -> IPersistFolder2::GetCurFolder -> display name.
+ */
+static HRESULT folder_path_from_dispatch(IDispatch *disp, HWND *out_hwnd,
+                                         wchar_t *out_path, UINT cch) {
+    IWebBrowser2 *wb = NULL;
+    IServiceProvider *sp = NULL;
+    IShellBrowser *sb = NULL;
+    IShellView *sv = NULL;
+    IFolderView *fv = NULL;
+    IShellFolder *folder = NULL;
+    IPersistFolder2 *persist = NULL;
+    LPITEMIDLIST pidl = NULL;
+    SHANDLE_PTR lhwnd = 0;
+    HRESULT hr;
+
+    *out_hwnd = NULL;
+    out_path[0] = L'\0';
+
+    hr = IDispatch_QueryInterface(disp, &IID_IWebBrowser2, (void**)&wb);
+    if (FAILED(hr) || !wb) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    hr = IWebBrowser2_get_HWND(wb, &lhwnd);
+    if (SUCCEEDED(hr)) *out_hwnd = (HWND)(LONG_PTR)lhwnd;
+    hr = IWebBrowser2_QueryInterface(wb, &IID_IServiceProvider, (void**)&sp);
+    IWebBrowser2_Release(wb);
+    if (FAILED(hr) || !sp) return FAILED(hr) ? hr : E_NOINTERFACE;
+    if (!*out_hwnd) { IServiceProvider_Release(sp); return E_FAIL; }
+
+    hr = IServiceProvider_QueryService(sp, &SID_STopLevelBrowser,
+                                       &IID_IShellBrowser, (void**)&sb);
+    IServiceProvider_Release(sp);
+    if (FAILED(hr) || !sb) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    hr = IShellBrowser_QueryActiveShellView(sb, &sv);
+    IShellBrowser_Release(sb);
+    if (FAILED(hr) || !sv) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    hr = IShellView_QueryInterface(sv, &IID_IFolderView, (void**)&fv);
+    IShellView_Release(sv);
+    if (FAILED(hr) || !fv) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    hr = IFolderView_GetFolder(fv, &IID_IShellFolder, (void**)&folder);
+    IFolderView_Release(fv);
+    if (FAILED(hr) || !folder) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    hr = IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void**)&persist);
+    if (SUCCEEDED(hr) && persist) {
+        hr = IPersistFolder2_GetCurFolder(persist, &pidl);
+        IPersistFolder2_Release(persist);
+    }
+    if (SUCCEEDED(hr) && pidl) {
+        PWSTR name = NULL;
+        hr = SHGetNameFromIDList(pidl, SIGDN_DESKTOPABSOLUTEPARSING, &name);
+        if (SUCCEEDED(hr) && name) {
+            if (name[0]) lstrcpynW(out_path, name, (int)cch);
+            CoTaskMemFree(name);
+        }
+        CoTaskMemFree(pidl);
+    }
+
+    IShellFolder_Release(folder);
+    return hr;
+}
+
+static napi_value pm_GetExplorerFolders(napi_env env, napi_callback_info info) {
+    /* COM is initialized at most once per process: the CoInitializeEx /
+     * CoUninitialize round-trip costs hundreds of ms, and this runs on the
+     * hide hot path. The process exit reclaims it. */
+    static BOOL com_ready = FALSE;
+    static BOOL com_state = -1; /* -1 = not tried, 0 = unavailable, 1 = ready */
+    napi_value arr;
+    HRESULT hr;
+    IShellWindows *sw = NULL;
+
+    napi_create_array(env, &arr);
+    (void)info;
+
+    if (com_state == 0) return arr;
+    if (!com_ready) {
+        hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+            com_ready = TRUE;
+            com_state = 1;
+        } else {
+            com_state = 0;
+            return arr;
+        }
+    }
+
+    hr = CoCreateInstance(&CLSID_ShellWindows, NULL, CLSCTX_ALL,
+                          &IID_IShellWindows, (void**)&sw);
+    if (SUCCEEDED(hr) && sw) {
+        long count = 0;
+        long i;
+        uint32_t index = 0;
+        if (SUCCEEDED(IShellWindows_get_Count(sw, &count))) {
+            for (i = 0; i < count; i++) {
+                VARIANT vi;
+                IDispatch *disp = NULL;
+                HWND hwnd = NULL;
+                wchar_t path[MAX_PATH];
+                napi_value obj, hwnd_val, path_val;
+                char hwnd_buf[64];
+                char utf8[MAX_PATH * 3];
+
+                VariantInit(&vi);
+                V_VT(&vi) = VT_I4;
+                V_I4(&vi) = i;
+
+                hr = IShellWindows_Item(sw, vi, &disp);
+                if (FAILED(hr) || !disp) continue;
+
+                hr = folder_path_from_dispatch(disp, &hwnd, path, MAX_PATH);
+                IDispatch_Release(disp);
+                if (FAILED(hr) || !hwnd || !path[0]) continue;
+                if (!IsWindowVisible(hwnd)) continue;
+
+                hwnd_to_str(hwnd, hwnd_buf, sizeof(hwnd_buf));
+                utf8[0] = '\0';
+                wide_to_utf8(path, utf8, sizeof(utf8));
+
+                if (napi_create_object(env, &obj) != napi_ok) continue;
+                napi_create_string_utf8(env, hwnd_buf, NAPI_AUTO_LENGTH, &hwnd_val);
+                napi_create_string_utf8(env, utf8, NAPI_AUTO_LENGTH, &path_val);
+                napi_set_named_property(env, obj, "hwnd", hwnd_val);
+                napi_set_named_property(env, obj, "path", path_val);
+                napi_set_element(env, arr, index++, obj);
+            }
+        }
+        IShellWindows_Release(sw);
+    }
+
+    return arr;
+}
+
+/* ------------------------------------------------------------------ *
+ *  Hidden path detection                                              *
+ * ------------------------------------------------------------------ */
+
+/*
+ * True when the path itself or any of its ancestors carries
+ * FILE_ATTRIBUTE_HIDDEN (the Windows "Oculto" attribute).
+ */
+static napi_value pm_IsHiddenPath(napi_env env, napi_callback_info info) {
+    char utf8[MAX_PATH * 3];
+    wchar_t wpath[MAX_PATH];
+    size_t len = 0;
+    BOOL hidden = FALSE;
+    size_t i;
+    napi_value ret;
+
+    utf8[0] = '\0';
+    if (get_string_arg(env, info, 0, utf8, sizeof(utf8), 1, NULL, NULL) != napi_ok) {
+        utf8[0] = '\0';
+    }
+
+    if (utf8[0] && MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wpath, MAX_PATH) > 0) {
+        size_t total = wcslen(wpath);
+        /* Volume roots report Hidden|System by design: a path that *ends* on a
+         * separator is a root and must never be treated as hidden. */
+        BOOL ends_with_separator = total > 0 &&
+            (wpath[total - 1] == L'\\' || wpath[total - 1] == L'/');
+        for (i = 0; wpath[i] && !hidden; i++) {
+            if (wpath[i] == L'\\' || wpath[i] == L'/') {
+                wchar_t saved = wpath[i];
+                size_t part_len;
+                DWORD attrs;
+
+                wpath[i] = L'\0';
+                part_len = wcslen(wpath);
+                /* Roots ("C:", "\\\\", "\\\\server") carry no useful attribute. */
+                if (part_len >= 2 && wpath[part_len - 1] != L':') {
+                    attrs = GetFileAttributesW(wpath);
+                    if (attrs != INVALID_FILE_ATTRIBUTES &&
+                        (attrs & FILE_ATTRIBUTE_HIDDEN)) hidden = TRUE;
+                }
+                wpath[i] = saved;
+            }
+        }
+        if (!hidden && !ends_with_separator) {
+            DWORD attrs = GetFileAttributesW(wpath);
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_HIDDEN)) hidden = TRUE;
+        }
+    }
+
+    napi_get_boolean(env, hidden, &ret);
+    return ret;
+}
+
+/* ------------------------------------------------------------------ *
  *  ProcessManager constructor (no per-instance state)                *
  * ------------------------------------------------------------------ */
 
@@ -322,6 +526,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "openProcess",               NULL, pm_OpenProcess,               NULL, NULL, NULL, napi_default, NULL },
         { "closeHandle",               NULL, pm_CloseHandle,               NULL, NULL, NULL, napi_default, NULL },
         { "queryFullProcessImageName", NULL, pm_QueryFullProcessImageName, NULL, NULL, NULL, napi_default, NULL },
+        { "getExplorerFolders",        NULL, pm_GetExplorerFolders,        NULL, NULL, NULL, napi_default, NULL },
+        { "isHiddenPath",              NULL, pm_IsHiddenPath,              NULL, NULL, NULL, napi_default, NULL },
     };
 
     napi_value ctor;

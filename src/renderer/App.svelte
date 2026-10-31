@@ -9,7 +9,7 @@
   import TrayGuideModal from './components/TrayGuideModal.svelte';
   import ReviewModal from './components/ReviewModal.svelte';
   import ProModal from './pro/ProModal.svelte';
-  import { KEYBOARD_ROWS, acceleratorKeyLabels, matchesAccelerator } from './utils/accelerator.mjs';
+  import { acceleratorKeyLabels, highlightKeyboardKeys, matchesAccelerator } from './utils/accelerator.mjs';
 
   let viewFilterCaseSensitive = true;
   let viewFilterFocused = false;
@@ -56,6 +56,7 @@
   let ready = false; // Wait for initial state from main process before rendering
   let isFirstRun = false; // Onboarding mode for first-time users
   let onboardingStartupBusy = false;
+  let onboardingStartupDone = false;
   let onboardingStartupMessage = '';
   // Onboarding guiado: 1 = escolher a janela-alvo, 2 = aprender a ocultar,
   // 3 = aprender a restaurar, 4 = concluído. Nenhum passo avança sozinho: a
@@ -66,7 +67,6 @@
   let onboardingMisses = 0;
   let shortcutsPausedForOnboarding = false;
   let onboardingDemoHidden = false;
-  let onboardingCloseTimer = null;
   let toast = null;
   let toastTimer = null;
   let toastSeq = 0;
@@ -74,15 +74,55 @@
   $: hideShortcut = (config && config.hideKey) ? config.hideKey : 'F6';
   $: showShortcut = (config && config.showKey) ? config.showKey : 'Ctrl+F6';
   $: aboutUrl = (config && config.aboutUrl) ? config.aboutUrl : 'https://edenware.app/snapaway';
-  // Janelas que podem virar alvo do onboarding (as mesmas que o app oculta).
-  $: onboardingCandidates = (processes || [])
-    .filter((proc) => proc && proc.hwnd && (proc.title || proc.process))
-    .map((proc) => ({ ...proc, key: String(proc.hwnd) }))
-    .slice(0, 80);
+  // Janelas que podem virar alvo do onboarding.
+  // O wizard cria um filtro de processo (é o que o filtro "Proteger" faz), então
+  // a lista tem uma entrada por processo — a mesma unidade que o filtro
+  // realmente expressa. Antes era uma entrada por HWND: janelas internas do
+  // shell (ApplicationFrameWindow, ThumbnailDeviceHelperWnd, ...) não têm título e
+  // apareciam como dezenas de "explorer.exe" idênticos.
+  $: onboardingCandidates = buildOnboardingCandidates(processes);
+
+  function normalizeProcessName(name) {
+    return String(name || '').replace(/\.exe$/i, '').trim().toLowerCase();
+  }
+
+  function buildOnboardingCandidates(list) {
+    const groups = new Map();
+    for (const proc of list || []) {
+      if (!proc || !proc.hwnd) continue;
+      const processKey = normalizeProcessName(proc.process);
+      if (!processKey || processKey === 'snapaway') continue;
+      const title = typeof proc.title === 'string' ? proc.title.trim() : '';
+      const current = groups.get(processKey);
+      // O rótulo é a janela mais descritiva do processo; sem nenhuma janela com
+      // título sobra só janela interna do shell, que não serve de alvo.
+      if (!current || (!current.title && title) || (title && title.length > current.title.length)) {
+        groups.set(processKey, { window: proc, title });
+      }
+    }
+    const candidates = [];
+    for (const group of groups.values()) {
+      if (!group.title) continue;
+      candidates.push({
+        ...group.window,
+        title: group.title,
+        key: String(group.window.hwnd)
+      });
+    }
+    candidates.sort((a, b) => a.title.localeCompare(b.title));
+    return candidates.slice(0, 80);
+  }
   $: onboardingShortcut = onboardingStep === 3 ? showShortcut : hideShortcut;
   $: onboardingHighlight = (onboardingStep === 2 || onboardingStep === 3)
     ? acceleratorKeyLabels(onboardingShortcut)
     : [];
+  // Só a tecla da esquerda de cada modificador acende (o layout repete
+  // Ctrl/Alt/Shift/Win dos dois lados).
+  $: onboardingKeyboard = highlightKeyboardKeys(onboardingHighlight);
+
+  // Se o wizard for encerrado por qualquer caminho, os atalhos globais não podem
+  // ficar pausados pela prática dos passos 2 e 3.
+  $: if (!isFirstRun && shortcutsPausedForOnboarding) endOnboardingPractice();
 
   function t(key, params = []) {
     let value = (lang && lang[key]) || defaultWelcomeTexts[key] || key;
@@ -95,10 +135,6 @@
   function markFirstRunComplete() {
     if (!isFirstRun) return;
     isFirstRun = false;
-    if (onboardingCloseTimer) {
-      clearTimeout(onboardingCloseTimer);
-      onboardingCloseTimer = null;
-    }
     // Nunca deixar os atalhos pausados para trás (ver beginOnboardingPractice).
     endOnboardingPractice();
     try {
@@ -150,6 +186,45 @@
     } catch (error) {
       console.warn('[App.svelte] Could not resume global shortcuts after onboarding:', error);
     }
+  }
+
+  // O wizard precisa voltar ao passo 1 sempre que reabre: "Restore" nas opções
+  // reescreve a flag de primeira execução com o app já montado e, sem isso, o
+  // card reaparecia no ramo do passo 4 ("All set!").
+  let onboardingReportedOpen = null;
+  $: syncOnboardingState(isFirstRun);
+
+  function syncOnboardingState(open) {
+    if (open === onboardingReportedOpen) return;
+    onboardingReportedOpen = open;
+    if (open) {
+      resetOnboardingProgress();
+      // O wizard pode abrir com o app já montado ("Restore"): a lista de janelas
+      // precisa estar preenchida no passo 1.
+      refreshProcesses();
+    }
+    // O passo 1 tira o foco da janela (a pessoa vai abrir o app-alvo) e o
+    // auto-float de 5 s transformava o SnapAway no botão flutuante, fechando o
+    // wizard no meio; o main decide isso com esta flag.
+    if (window.api && window.api.setOnboardingActive) {
+      try {
+        window.api.setOnboardingActive(open);
+      } catch (error) {
+        console.warn('[App.svelte] Could not report onboarding state:', error);
+      }
+    }
+  }
+
+  async function resetOnboardingProgress() {
+    // Restaura a janela demo antes de esquecer o alvo escolhido.
+    await endOnboardingPractice();
+    onboardingStep = 1;
+    onboardingMisses = 0;
+    onboardingTarget = null;
+    onboardingTargetKey = '';
+    onboardingStartupBusy = false;
+    onboardingStartupDone = false;
+    onboardingStartupMessage = '';
   }
 
   function selectOnboardingTarget(candidate) {
@@ -218,11 +293,8 @@
       if (window.api && window.api.trackEvent) {
         window.api.trackEvent('onboarding_show_key_learned', { key: showShortcut });
       }
-      if (onboardingCloseTimer) clearTimeout(onboardingCloseTimer);
-      onboardingCloseTimer = setTimeout(() => {
-        onboardingCloseTimer = null;
-        markFirstRunComplete();
-      }, 1800);
+      // O passo final agora tem ações (ativar startup / concluir), então ele não
+      // pode fechar sozinho: quem encerra o wizard é o usuário.
       return;
     }
     onboardingMisses += 1;
@@ -239,11 +311,6 @@
     if (window.api && window.api.trackEvent) {
       window.api.trackEvent('onboarding_practice_skipped', { step: skippedStep });
     }
-    if (onboardingCloseTimer) clearTimeout(onboardingCloseTimer);
-    onboardingCloseTimer = setTimeout(() => {
-      onboardingCloseTimer = null;
-      markFirstRunComplete();
-    }, 1200);
   }
 
   // --- Toast (avisos curtos vindos do processo principal) -------------------
@@ -287,8 +354,8 @@
       }
 
       config.startup = !!result.isEnabled;
+      onboardingStartupDone = !!result.isEnabled;
       onboardingStartupMessage = t('STARTUP_SETUP_ENABLED') || 'Startup with Windows enabled.';
-      markFirstRunComplete();
     } catch (error) {
       onboardingStartupMessage = t('STARTUP_SETUP_FAILED') || 'Could not enable startup automatically.';
       console.error('[App.svelte] Error enabling startup from onboarding:', error);
@@ -1258,9 +1325,10 @@
           isFirstRun = true;
         }
 
-        if (isFirstRun && c && Array.isArray(c.filters) && c.filters.length > 0) {
-          isFirstRun = false;
-        }
+        // Não sair do onboarding por causa de config com filtros aqui: este
+        // handler roda em toda atualização de config, e o próprio wizard adiciona
+        // o primeiro filtro no passo 1 — isso fechava o wizard no meio. O caso de
+        // "usuário antigo com filtros" já é tratado uma única vez no onMount.
 
         // Ensure derived freemium state updates immediately when main process changes config
         try {
@@ -1354,6 +1422,12 @@
     refreshProcesses();
     updateSelectOptions();
 
+    // O passo 1 manda abrir o app-alvo antes de escolher: ao voltar o foco para a
+    // janela a lista é atualizada na hora, sem esperar o ciclo de 5 s.
+    window.addEventListener('focus', () => {
+      if (isFirstRun && onboardingStep === 1) refreshProcesses();
+    });
+
     // Aguarda o DOM estar pronto
     await new Promise(resolve => setTimeout(resolve, 0));
 
@@ -1402,10 +1476,6 @@
 
   onDestroy(() => {
     window.removeEventListener('keydown', handleOnboardingKeydown, true);
-    if (onboardingCloseTimer) {
-      clearTimeout(onboardingCloseTimer);
-      onboardingCloseTimer = null;
-    }
     if (toastTimer) {
       clearTimeout(toastTimer);
       toastTimer = null;
@@ -1430,38 +1500,41 @@
             <h2>{t('WELCOME_TO_SNAPAWAY')}</h2>
             <p>{t('ONBOARDING_STEP_1')}</p>
             <p class="onboarding-step-copy">{t('ONBOARDING_STEP_2')}</p>
-            <div class="onboarding-target-list" role="listbox" aria-label={t('ONBOARDING_STEP_2')}>
-              {#each onboardingCandidates as candidate (candidate.key)}
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={onboardingTargetKey === candidate.key}
-                  class="onboarding-target"
-                  class:is-selected={onboardingTargetKey === candidate.key}
-                  on:click={() => selectOnboardingTarget(candidate)}
-                >
-                  {#if candidate.icon}
-                    <img src={candidate.icon} alt="" aria-hidden="true" />
-                  {:else}
-                    <i class="fas fa-window-maximize" aria-hidden="true"></i>
-                  {/if}
-                  <span class="onboarding-target-copy">
-                    <strong>{candidate.title || candidate.process}</strong>
-                    <small>{candidate.process}{candidate.className ? ` · ${candidate.className}` : ''}</small>
-                  </span>
-                  {#if onboardingTargetKey === candidate.key}
-                    <i class="fas fa-check onboarding-target-check" aria-hidden="true"></i>
-                  {/if}
-                </button>
-              {/each}
-            </div>
-            <p class="onboarding-startup-copy">{t('ONBOARDING_STARTUP_HINT') || 'If you want, SnapAway can start with Windows.'}</p>
-            {#if onboardingStartupMessage}
-              <p class="onboarding-startup-status">{onboardingStartupMessage}</p>
+            {#if onboardingCandidates.length === 0}
+              <div class="onboarding-empty-targets" role="status">
+                <i class="fas fa-circle-info" aria-hidden="true"></i>
+                <span>{t('NO_WINDOWS_DETECTED')}</span>
+              </div>
+            {:else}
+              <div class="onboarding-target-list" role="listbox" aria-label={t('ONBOARDING_STEP_2')}>
+                {#each onboardingCandidates as candidate (candidate.key)}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={onboardingTargetKey === candidate.key}
+                    class="onboarding-target"
+                    class:is-selected={onboardingTargetKey === candidate.key}
+                    on:click={() => selectOnboardingTarget(candidate)}
+                  >
+                    {#if candidate.icon}
+                      <img src={candidate.icon} alt="" aria-hidden="true" />
+                    {:else}
+                      <i class="fas fa-window-maximize" aria-hidden="true"></i>
+                    {/if}
+                    <span class="onboarding-target-copy">
+                      <strong>{candidate.title || candidate.process}</strong>
+                      <small>{candidate.process}{candidate.className ? ` · ${candidate.className}` : ''}</small>
+                    </span>
+                    {#if onboardingTargetKey === candidate.key}
+                      <i class="fas fa-check onboarding-target-check" aria-hidden="true"></i>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
             {/if}
-            <div class="onboarding-actions">
-              <button class="onboarding-action onboarding-action-secondary" on:click={enableStartupFromOnboarding} disabled={onboardingStartupBusy}>
-                {onboardingStartupBusy ? (t('LOADING') || 'Please wait...') : (t('ENABLE_STARTUP_WITH_WINDOWS') || 'Enable startup with Windows')}
+            <div class="onboarding-actions onboarding-actions-target">
+              <button class="onboarding-refresh" title={lang.REFRESH} aria-label={lang.REFRESH} on:click={refreshProcesses}>
+                <i class="fas fa-sync-alt" aria-hidden="true"></i>&nbsp;{lang.REFRESH}
               </button>
               <button class="onboarding-action" on:click={confirmOnboardingTarget} disabled={!onboardingTarget}>
                 {t('ONBOARDING_NEXT') || 'Next'}
@@ -1472,14 +1545,14 @@
             <h2>{onboardingStep === 2 ? t('ONBOARDING_STEP_3', [hideShortcut]) : t('ONBOARDING_STEP_4', [showShortcut])}</h2>
             <p class="onboarding-step-copy onboarding-press-copy">{t('ONBOARDING_PRESS_KEY', [onboardingShortcut])}</p>
             <div class="onboarding-keyboard" aria-hidden="true">
-              {#each KEYBOARD_ROWS as row}
+              {#each onboardingKeyboard as row}
                 <div class="onboarding-keyboard-row">
-                  {#each row as keyLabel}
+                  {#each row as key}
                     <span
                       class="onboarding-key"
-                      class:is-target={onboardingHighlight.includes(keyLabel)}
-                      class:is-wide={keyLabel.length > 3}
-                    >{keyLabel}</span>
+                      class:is-target={key.target}
+                      class:is-wide={key.label.length > 3}
+                    >{key.label}</span>
                   {/each}
                 </div>
               {/each}
@@ -1491,6 +1564,18 @@
             <div class="onboarding-ready">
               <i class="fas fa-check-circle" aria-hidden="true"></i>
               <h2>{t('ONBOARDING_READY') || 'All set!'}</h2>
+            </div>
+            <p class="onboarding-startup-copy">{t('ONBOARDING_STARTUP_HINT') || 'If you want, SnapAway can start with Windows.'}</p>
+            {#if onboardingStartupMessage}
+              <p class="onboarding-startup-status">{onboardingStartupMessage}</p>
+            {/if}
+            <div class="onboarding-actions">
+              <button class="onboarding-action onboarding-action-secondary" on:click={enableStartupFromOnboarding} disabled={onboardingStartupBusy || onboardingStartupDone}>
+                {onboardingStartupBusy ? (t('LOADING') || 'Please wait...') : (t('ENABLE_STARTUP_WITH_WINDOWS') || 'Enable startup with Windows')}
+              </button>
+              <button class="onboarding-action" on:click={markFirstRunComplete}>
+                {t('ONBOARDING_FINISH') || 'Start using SnapAway'}
+              </button>
             </div>
           {/if}
         </div>
@@ -1819,6 +1904,24 @@
     margin-top: 0.25rem;
   }
 
+  /* Passo 1: Refresh e Next dividem a mesma linha, então o Next fica com o
+     espaço que sobra em vez de metade da largura. */
+  .onboarding-actions-target {
+    grid-template-columns: auto 1fr;
+    align-items: stretch;
+    margin-top: 0.55rem;
+  }
+
+  .onboarding-card .onboarding-actions-target .onboarding-action,
+  .onboarding-actions-target .onboarding-refresh {
+    margin-top: 0;
+  }
+
+  .onboarding-actions-target .onboarding-refresh {
+    justify-content: center;
+    padding: .5rem .9rem;
+  }
+
   .onboarding-card .onboarding-action-secondary {
     background: transparent;
     color: ButtonText;
@@ -1869,6 +1972,33 @@
     color: FieldText;
   }
 
+  .onboarding-empty-targets {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: .5rem;
+    margin: .3rem 0 .55rem;
+    padding: .6rem .75rem;
+    border: 1px solid #e0b23c;
+    border-radius: 8px;
+    background: rgba(224, 178, 60, .18);
+    line-height: 140%;
+  }
+
+  .onboarding-empty-targets > i {
+    color: #e0b23c;
+  }
+
+  .onboarding-refresh {
+    display: inline-flex;
+    align-items: center;
+    padding: .25rem .6rem;
+    border: 1px solid ButtonBorder;
+    border-radius: 6px;
+    background: ButtonFace;
+    color: ButtonText;
+  }
+
   .onboarding-target:hover,
   .onboarding-target:focus {
     background: rgba(127,127,127,.18);
@@ -1876,7 +2006,21 @@
 
   .onboarding-target.is-selected {
     border-color: Highlight;
+    /* Fallback para navegadores sem color-mix(); o tom azulado precisa ser
+       visível no tema escuro, onde só a borda não diferencia o item. */
     background: rgba(127,127,127,.22);
+    background: color-mix(in srgb, Highlight 30%, transparent);
+    box-shadow: inset 3px 0 0 Highlight;
+  }
+
+  .onboarding-target.is-selected:hover,
+  .onboarding-target.is-selected:focus {
+    background: rgba(127,127,127,.28);
+    background: color-mix(in srgb, Highlight 38%, transparent);
+  }
+
+  .onboarding-target.is-selected .onboarding-target-copy small {
+    opacity: .85;
   }
 
   .onboarding-target img {
@@ -1914,7 +2058,15 @@
 
   .onboarding-target-check {
     flex: 0 0 auto;
-    color: Highlight;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.1rem;
+    height: 1.1rem;
+    border-radius: 999px;
+    background: Highlight;
+    color: HighlightText;
+    font-size: .62rem;
   }
 
   .onboarding-card .onboarding-action:disabled {

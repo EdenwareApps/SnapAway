@@ -45,13 +45,6 @@ for (const lang of languages) {
   check(`${lang}: marcadores {n} preservados`, placeholderBreaks.length === 0, placeholderBreaks.slice(0, 5).join(', '))
 }
 
-// getRevealHintNotificationBody() substitui o literal "Ctrl+F6" pelo atalho real,
-// então toda tradução precisa citar exatamente esse texto.
-for (const lang of languages) {
-  const body = texts[lang].REVEAL_HINT_NOTIFICATION_BODY
-  check(`${lang}: dica de restauração cita Ctrl+F6`, typeof body === 'string' && body.includes('Ctrl+F6'), body)
-}
-
 // As opções de recurso Pro e o pedido de avaliação são o que aparece no momento
 // em que o usuário decide comprar; não podem sobrar em inglês.
 for (const key of ['PRO_UPSELL_TITLE', 'PRO_UPSELL_CTA', 'PRO_UPSELL_DISMISS', 'REVIEW_TITLE', 'REVIEW_RATE_NOW']) {

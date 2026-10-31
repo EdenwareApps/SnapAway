@@ -240,7 +240,6 @@ contextBridge.exposeInMainWorld('api', {
   showSpecificWindow: hwnd => ipcRenderer.invoke('show-specific-window', hwnd),
   setMaskChar: charOrHTMLEntity => ipcRenderer.invoke('set-mask-char', charOrHTMLEntity),
   onUpdateNotificationBadge: callback => ipcRenderer.on('update-notification-badge', callback),
-  onRevealHint: callback => ipcRenderer.on('show-reveal-hint', callback),
   // License system APIs
   getProStatus: () => ipcRenderer.invoke('get-pro-status'),
   getProUpsell: () => ipcRenderer.invoke('get-pro-upsell'),
@@ -277,6 +276,7 @@ contextBridge.exposeInMainWorld('api', {
   resumeGlobalShortcuts: () => ipcRenderer.invoke('resume-global-shortcuts'),
   pauseAutoFloat: () => ipcRenderer.send('pause-auto-float'),
   resumeAutoFloat: () => ipcRenderer.send('resume-auto-float'),
+  setOnboardingActive: active => ipcRenderer.send('set-onboarding-active', !!active),
 
   // Cloaking APIs
   selectCloakIcon: () => ipcRenderer.invoke('select-cloak-icon'),

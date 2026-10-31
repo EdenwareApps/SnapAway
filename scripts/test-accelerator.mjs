@@ -6,6 +6,7 @@ import assert from 'node:assert'
 import {
   KEYBOARD_ROWS,
   acceleratorKeyLabels,
+  highlightKeyboardKeys,
   matchesAccelerator,
   normalizeEventKey,
   normalizeKeyName,
@@ -104,6 +105,32 @@ for (const accelerator of drawableAccelerators) {
 check('teclado tem 12 teclas de função', KEYBOARD_ROWS[0].filter((label) => /^F\d{1,2}$/.test(label)).length === 12)
 check('F6 aparece uma única vez no teclado', KEYBOARD_ROWS.flat().filter((label) => label === 'F6').length === 1)
 check('teclado tem Ctrl dos dois lados', KEYBOARD_ROWS.flat().filter((label) => label === 'Ctrl').length === 2)
+
+// --- Teclas que acendem ---------------------------------------------------
+const litTargets = (accelerator) => highlightKeyboardKeys(acceleratorKeyLabels(accelerator))
+  .flat()
+  .filter((key) => key.target)
+  .map((key) => key.label)
+const sortedLit = (accelerator) => JSON.stringify(litTargets(accelerator).slice().sort())
+
+check('Ctrl+F6 acende duas teclas, não três', litTargets('Ctrl+F6').length === 2,
+  JSON.stringify(litTargets('Ctrl+F6')))
+check('Ctrl+F6 acende um único Ctrl', litTargets('Ctrl+F6').filter((label) => label === 'Ctrl').length === 1,
+  JSON.stringify(litTargets('Ctrl+F6')))
+check('Ctrl+F6 acende Ctrl, F6 e nada mais', sortedLit('Ctrl+F6') === JSON.stringify(['Ctrl', 'F6'].sort()),
+  JSON.stringify(litTargets('Ctrl+F6')))
+check('Shift+F6 acende só o Shift da esquerda', litTargets('Shift+F6').filter((label) => label === 'Shift').length === 1,
+  JSON.stringify(litTargets('Shift+F6')))
+check('Win+F6 acende só o Win da esquerda', litTargets('Win+F6').filter((label) => label === 'Win').length === 1,
+  JSON.stringify(litTargets('Win+F6')))
+check('Ctrl+Alt+H acende Ctrl, Alt e H', sortedLit('Ctrl+Alt+H') === JSON.stringify(['Ctrl', 'Alt', 'H'].sort()),
+  JSON.stringify(litTargets('Ctrl+Alt+H')))
+check('tecla destacada fica na metade esquerda do teclado', (() => {
+  const row = highlightKeyboardKeys(['Ctrl'])[KEYBOARD_ROWS.length - 1]
+  const index = row.findIndex((key) => key.target)
+  return index >= 0 && index < row.length / 2
+})())
+check('nenhuma tecla acende sem atalho', litTargets('').length === 0)
 
 console.log(`\n${passed} passed, ${failed} failed`)
 assert.strictEqual(failed, 0)

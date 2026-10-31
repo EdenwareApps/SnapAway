@@ -1,7 +1,7 @@
 {
   "name": "snapaway",
   "productName": "SnapAway",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "main": "out/main/index.js",
   "license": "GPL-3.0-only",
   "author": "Edenware",
@@ -22,7 +22,8 @@
     "test:languages": "node scripts/test-languages.js",
     "test:accelerator": "node scripts/test-accelerator.mjs",
     "test:version-compare": "node scripts/test-version-compare.js",
-    "test": "npm run test:window-eligibility && npm run test:transition-trace && npm run test:zero-area-windows && npm run test:pro-upsell && npm run test:telemetry-log && npm run test:languages && npm run test:accelerator && npm run test:version-compare",
+    "test:hidden-explorer": "node scripts/test-hidden-explorer.js",
+    "test": "npm run test:window-eligibility && npm run test:transition-trace && npm run test:zero-area-windows && npm run test:pro-upsell && npm run test:telemetry-log && npm run test:languages && npm run test:accelerator && npm run test:version-compare && npm run test:hidden-explorer",
     "symbols:upload": "node scripts/upload-native-symbols.js",
     "build": "electron-vite build && npm run clean:nodeexe:out && npm run copy-tray-icons && npm run copy:nodeexe:out",
     "copy-tray-icons": "node scripts/copy-tray-icons.js",

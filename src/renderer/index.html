@@ -527,47 +527,6 @@
         background: url('assets/images/locked.png') no-repeat center/contain;
       }
 
-      #reveal-hotspot-hint {
-        position: fixed;
-        bottom: 12px;
-        right: 12px;
-        width: 18px;
-        height: 18px;
-        border-radius: 50%;
-        pointer-events: none;
-        opacity: 0;
-        z-index: 1001;
-        transition: opacity 0.25s ease;
-        box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.55);
-      }
-
-      body.hide-state.reveal-hint-active #reveal-hotspot-hint {
-        opacity: 0.8;
-        animation: revealHotspotPulse 2s ease-out forwards;
-      }
-
-      @keyframes revealHotspotPulse {
-        0% {
-          opacity: 0;
-          transform: scale(0.9);
-          box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.6);
-        }
-        20% {
-          opacity: 0.6;
-          transform: scale(1.05);
-          box-shadow: 0 0 0 10px rgba(255, 255, 255, 0.12);
-        }
-        100% {
-          opacity: 0;
-          transform: scale(1.1);
-          box-shadow: 0 0 0 18px rgba(255, 255, 255, 0);
-        }
-      }
-
-
-
-
-
       @keyframes pulse {
         0% {
           transform: scale(1);
@@ -804,7 +763,6 @@
         title="SnapAway"
       ></button>
     </div>
-    <div id="reveal-hotspot-hint" aria-hidden="true"></div>
 
     <!-- Keypad Container (inicialmente oculto) -->
     <div class="keypad-container" style="display: none;" tabindex="0">
@@ -1437,21 +1395,6 @@
         // Update auto-refresh when state changes
         updateAutoRefresh();
       });
-
-      if (window.api.onRevealHint) {
-        window.api.onRevealHint(() => {
-          const hint = document.getElementById('reveal-hotspot-hint');
-          if (!hint) return;
-          document.body.classList.add('reveal-hint-active');
-          if (window.__snapawayRevealHintTimer) {
-            window.clearTimeout(window.__snapawayRevealHintTimer);
-          }
-          window.__snapawayRevealHintTimer = window.setTimeout(() => {
-            document.body.classList.remove('reveal-hint-active');
-            window.__snapawayRevealHintTimer = null;
-          }, 2200);
-        });
-      }
 
       // Listen for titlebar toggle
       window.api.onToggleTitlebar((_, show) => {
