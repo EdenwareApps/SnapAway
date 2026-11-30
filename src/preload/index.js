@@ -249,6 +249,10 @@ contextBridge.exposeInMainWorld('api', {
   deactivateLicense: () => ipcRenderer.invoke('deactivate-license'),
   checkAppLimit: currentCount => ipcRenderer.invoke('check-app-limit', currentCount),
   openPaymentPage: () => ipcRenderer.invoke('open-payment-page'),
+  getStoredLicenseKey: () => ipcRenderer.invoke('license-stored-key'),
+  getPaymentReceipt: (licenseKey) => ipcRenderer.invoke('license-payment-receipt', licenseKey),
+  openAccountPortal: () => ipcRenderer.invoke('open-account-portal'),
+  openStoreSupportMail: (payload) => ipcRenderer.invoke('open-store-support-mail', payload),
 
   // Microsoft Store IAP APIs
   checkPro: () => ipcRenderer.invoke('check-pro'),
@@ -262,6 +266,7 @@ contextBridge.exposeInMainWorld('api', {
   getIapStatus: () => ipcRenderer.invoke('get-iap-status'),
   getPremiumCapabilities: () => ipcRenderer.invoke('get-premium-capabilities'),
   generateIapDiagnosticReport: () => ipcRenderer.invoke('generate-iap-diagnostic-report'),
+  recheckStoreEntitlement: () => ipcRenderer.invoke('recheck-store-entitlement'),
 
   // Proture APIs
   setPassword: password => ipcRenderer.invoke('set-password', password),

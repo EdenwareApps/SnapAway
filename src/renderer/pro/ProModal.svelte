@@ -1,5 +1,8 @@
 ﻿<script>
   import { createEventDispatcher, onMount, tick } from 'svelte';
+  import ActivationSuccess from './ActivationSuccess.svelte';
+  import StorePurchaseSuccess from './StorePurchaseSuccess.svelte';
+  import KeyRecovery from './KeyRecovery.svelte';
   
   export let lang = {};
   export let currentAppCount = 0;
@@ -26,12 +29,12 @@
   let storeInitResult = null;
   let isStoreInitLoading = false;
   const storeProductId = '9NNLVZPCLLTZ';
-  // Preço base do SnapAway Pro na Store (US$ 14,99). Só aparece como
-  // placeholder enquanto o preço real da Store não carrega; mercados com preço
-  // próprio (BR, IN, NG, PH) recebem o valor local via getIapProducts.
-  const fallbackStorePrice = 'US$ 14,99';
-  const storePriceCacheKey = 'snapaway.lastKnownStorePrice';
-  let lastKnownStorePrice = loadCachedStorePrice();
+  // Nenhum preço é escrito na app: a Store e o Hub são as únicas fontes e cada
+  // um mostra o seu preço no respectivo checkout.
+  let successPanel = null; // null | 'license' | 'store'
+  let showRecovery = false;
+  let activatedLicenseKey = '';
+  let storePurchaseResult = null;
 
   function getBillingAvailability(capabilities) {
     if (!capabilities || !capabilities.billing) {
@@ -40,55 +43,13 @@
     return capabilities.billing.available === true;
   }
 
-  function loadCachedStorePrice() {
-    if (typeof localStorage === 'undefined') {
-      return fallbackStorePrice;
-    }
-
-    try {
-      const cachedPrice = localStorage.getItem(storePriceCacheKey);
-      return hasValidStorePrice(cachedPrice) ? cachedPrice.trim() : fallbackStorePrice;
-    } catch (error) {
-      console.warn('[ProModal] Failed to read cached store price:', error);
-      return fallbackStorePrice;
-    }
-  }
-
-  function saveCachedStorePrice(price) {
-    if (!hasValidStorePrice(price)) return;
-
-    const normalizedPrice = price.trim();
-    lastKnownStorePrice = normalizedPrice;
-
-    if (typeof localStorage === 'undefined') {
-      return;
-    }
-
-    try {
-      localStorage.setItem(storePriceCacheKey, normalizedPrice);
-    } catch (error) {
-      console.warn('[ProModal] Failed to persist store price:', error);
-    }
-  }
-
-  function hasValidStorePrice(rawPrice) {
-    if (typeof rawPrice !== 'string') return false;
-
-    const trimmed = rawPrice.trim();
-    if (!trimmed) return false;
-
-    const normalized = trimmed.toLowerCase();
-    if (normalized.includes('free') || normalized.includes('gratis')) {
-      return false;
-    }
-
-    const numericCandidate = trimmed.replace(/[^\d.,-]/g, '').replace(',', '.');
-    if (!numericCandidate) return false;
-
-    const amount = Number.parseFloat(numericCandidate);
-    return Number.isFinite(amount) && amount > 0;
+  function finishSuccess() {
+    successPanel = null;
+    dispatch('activated');
+    closeModal();
   }
   
+
   function closeModal() {
     dispatch('close');
   }
@@ -114,10 +75,7 @@
 
       const products = await window.api.getIapProducts();
       if (Array.isArray(products)) {
-        storeProductInfo = products.find(item => item.id === storeProductId);
-        if (hasValidStorePrice(storeProductInfo?.price)) {
-          saveCachedStorePrice(storeProductInfo.price);
-        }
+        storeProductInfo = products.find(item => item.id === storeProductId) || null;
       }
     } catch (error) {
       console.error('Error loading Store product info:', error);
@@ -241,13 +199,11 @@
       const status = result?.status || 'Error';
 
       if (status === 'Purchased' || status === 'AlreadyPurchased') {
-        activationMessage = lang.PURCHASE_SUCCESS || 'Purchase completed successfully!';
-        activationStatus = 'success';
-
-        setTimeout(() => {
-          dispatch('activated');
-          closeModal();
-        }, 2000);
+        // The confirmation panel stays until the user reads it; no auto-close.
+        activationMessage = '';
+        activationStatus = null;
+        storePurchaseResult = result || null;
+        successPanel = 'store';
       } else if (status === 'NotPurchased') {
         activationMessage = lang.PURCHASE_CANCELLED || 'Purchase cancelled.';
         activationStatus = 'info';
@@ -308,7 +264,6 @@
   async function activateLicense() {
     if (!licenseKey.trim()) {
       activationMessage = lang.ENTER_LICENSE_KEY || 'Please enter a license key';
-      activationSuccess = false;
       return;
     }
     
@@ -320,26 +275,24 @@
         const result = await window.api.activateLicense(licenseKey.trim());
         
         if (result.success) {
-          activationMessage = lang.LICENSE_ACTIVATED || 'License activated successfully!';
-          activationSuccess = true;
-          
-          // Close modal after 2 seconds and reload Pro status
-          setTimeout(() => {
-            dispatch('activated');
-            closeModal();
-          }, 2000);
+          // Keep the key on screen: the success panel is the only place where
+          // the buyer can read/copy it again. The modal closes on Continue.
+          activationMessage = '';
+          activationStatus = null;
+          activatedLicenseKey = result.licenseKey || licenseKey.trim();
+          successPanel = 'license';
         } else {
           activationMessage = result.message || lang.ACTIVATION_FAILED || 'Activation failed';
-          activationSuccess = false;
+          activationStatus = 'error';
         }
       } else {
         activationMessage = 'API not available';
-        activationSuccess = false;
+        activationStatus = 'error';
       }
     } catch (error) {
       console.error('License activation error:', error);
       activationMessage = lang.ACTIVATION_FAILED || 'Activation failed. Please try again.';
-      activationSuccess = false;
+      activationStatus = 'error';
     } finally {
       isActivating = false;
     }
@@ -372,9 +325,7 @@
     ? ((lang.PRO_FEATURE_SPECIFIC_MESSAGE || defaultProFeatureMessage).replace('{0}', featureTitle))
     : '';
 
-  $: displayStorePrice = hasValidStorePrice(storeProductInfo?.price)
-    ? storeProductInfo.price.trim()
-    : lastKnownStorePrice;
+  $: canShowOffer = !successPanel && !showRecovery;
 </script>
 
 <!-- svelte-ignore a11y-no-noninteractive-element-interactions -->
@@ -386,6 +337,13 @@
     </div>
     
     <div class="modal-body">
+      {#if successPanel === 'license'}
+        <ActivationSuccess {lang} licenseKey={activatedLicenseKey} on:done={finishSuccess} />
+      {:else if successPanel === 'store'}
+        <StorePurchaseSuccess {lang} purchaseResult={storePurchaseResult} on:done={finishSuccess} />
+      {:else if showRecovery}
+        <KeyRecovery {lang} on:back={() => { showRecovery = false; }} />
+      {:else}
       {#if feature && feature !== 'appLimit'}
         <div class="limit-warning">
           <h3>⚠ {featureTitle}</h3>
@@ -410,7 +368,7 @@
       {#if !showLicenseInput}
         <div class="pricing">
           <h3>💰 {storeProductInfo?.title || lang.LIFETIME_UNLOCK || lang.LIFETIME_LICENSE || 'Lifetime Unlock'}</h3>
-          <div class="price">{displayStorePrice}</div>
+          <p class="price-note">{lang.SEE_PRICE_AT_CHECKOUT || 'You will see the exact price at checkout.'}</p>
           <p>{lang.ONE_TIME_PAYMENT || 'One-time payment, lifetime access'}</p>
           <ul class="benefits">
             <li>✓ {lang.SECURE_PAYMENT}</li>
@@ -458,8 +416,10 @@
           {/if}
         </div>
       {/if}
+      {/if}
     </div>
     
+    {#if !successPanel && !showRecovery}
     <div class="modal-footer">
       {#if !showLicenseInput}
         <button class="secondary-button" on:click={toggleLicenseInput}>
@@ -470,7 +430,6 @@
             <i class="fas fa-spinner fa-spin"></i> {lang.PURCHASING || 'Purchasing...'}
           {:else}
             <i class="fas fa-shopping-cart"></i> {lang.BUY_IN_STORE || 'Buy in Microsoft Store'}
-            &nbsp;({displayStorePrice})
           {/if}
         </button>
       {:else}
@@ -490,6 +449,13 @@
         </button>
       {/if}
     </div>
+
+    <div class="footer-links">
+      <button class="link-button" type="button" on:click={() => { showLicenseInput = false; showRecovery = true; }}>
+        <i class="fas fa-life-ring"></i> {lang.LOST_KEY_TITLE || 'I lost my key'}
+      </button>
+    </div>
+    {/if}
     
     <div class="modal-body pro-features-section">
       <div class="pro-features">
@@ -685,11 +651,32 @@
     font-size: 1.1rem;
   }
   
-  .price {
-    font-size: 2rem;
-    font-weight: bold;
-    color: white;
-    margin: 4px 0;
+  .price-note {
+    font-size: 0.95rem;
+    color: #e2e8f0;
+    margin: 4px 0 12px 0;
+    font-weight: 600;
+  }
+  
+  .footer-links {
+    display: flex;
+    justify-content: center;
+    padding: 0 24px 16px 24px;
+  }
+  
+  .link-button {
+    background: none;
+    border: none;
+    padding: 4px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    color: #cbd5e0;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  
+  .link-button:hover {
+    color: #ffffff;
   }
   
   .pricing p {

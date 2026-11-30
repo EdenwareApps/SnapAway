@@ -494,6 +494,9 @@ class LicenseManager {
                 if (saved) {
                     return {
                         success: true,
+                        // The key shown to the buyer must be the one the licence
+                        // server issued, never one rebuilt on the client.
+                        licenseKey: serverData?.licenseKey || sanitizedKey,
                         features: this.ProFeatures,
                         message: 'License activated successfully'
                     };
@@ -539,6 +542,49 @@ class LicenseManager {
         }
         
         return sanitized;
+    }
+
+    // Key currently stored on this machine (already signed and validated).
+    getStoredLicenseKey() {
+        const license = this.loadLicense();
+        return license && license.key ? license.key : null;
+    }
+
+    // Public and limited payment status for a licence key. This is the only
+    // source allowed for the printable receipt: no amount, date or product
+    // name may be written in the app.
+    async fetchPaymentReceipt(licenseKey) {
+        const sanitizedKey = this.sanitizeLicenseKey(licenseKey);
+        if (!sanitizedKey || !this.licenseServer) {
+            return { success: false, message: 'Invalid license key' };
+        }
+
+        try {
+            const response = await superagent
+                .get(`${this.licenseServer}/api/payment/public-status`)
+                .query({ license_key: sanitizedKey })
+                .timeout(10000);
+
+            const body = response.body || {};
+            if (!body.success || !body.payment) {
+                return { success: false, message: 'No payment record found for this license key' };
+            }
+
+            return { success: true, payment: body.payment };
+        } catch (error) {
+            if (error.status === 404) {
+                return { success: false, message: 'No payment record found for this license key' };
+            }
+            console.warn('[LICENSE] Could not fetch payment status:', error.message);
+            return { success: false, message: 'Could not reach the license server' };
+        }
+    }
+
+    // Account portal where a buyer signs in with their e-mail and sees the
+    // licences bound to it. Key recovery happens server-side; the app never
+    // asks the server whether an e-mail has a licence (no client enumeration).
+    getAccountPortalUrl() {
+        return 'https://edenware.app/hub/account/';
     }
 
     // Track a Microsoft Store purchase (IAP). Store purchases grant Pro

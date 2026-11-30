@@ -3961,6 +3961,50 @@ ipcMain.handle('get-license-info', async (event) => {
     }
 });
 
+ipcMain.handle('recheck-store-entitlement', async () => {
+    try {
+        if (typeof iapModule.initStoreContext === 'function') {
+            try {
+                await iapModule.initStoreContext();
+            } catch (initErr) {
+                console.warn('[IAP-IPC] Store context init failed in recheck:', initErr && initErr.message ? initErr.message : String(initErr));
+            }
+        }
+
+        await refreshStoreProEntitlement('manual-recheck', 5000);
+        enforceProCheck();
+
+        const licenseInfo = await iapModule.getLicenseInfo();
+        const storeContext = getStoreInstallContext ? getStoreInstallContext() : {};
+        const isPro = !!(licenseInfo && licenseInfo.isPro) || !!config.isPro;
+
+        if (window) {
+            window.webContents.send('state', { isPro: config.isPro });
+        }
+
+        return {
+            success: true,
+            isPro,
+            status: isPro ? 'Purchased' : 'NotPurchased',
+            productId: defaultStoreIapProductId,
+            licensedProductIds: licenseInfo?.licensedProductIds || [],
+            storeContextUserId: licenseInfo?.storeContextUserId || null,
+            storeContextUserValid: licenseInfo?.storeContextUserValid,
+            isStoreInstall: !!storeContext.isStoreInstall,
+            timestamp: new Date().toISOString()
+        };
+    } catch (error) {
+        console.error('[IAP-IPC] Error rechecking Store entitlement:', error);
+        return {
+            success: false,
+            isPro: false,
+            status: 'Error',
+            productId: defaultStoreIapProductId,
+            error: error && error.message ? error.message : String(error)
+        };
+    }
+});
+
 ipcMain.handle('request-purchase', async (event, productId) => {
     try {
         const storeContext = getStoreInstallContext();
@@ -4642,14 +4686,79 @@ ipcMain.handle('check-app-limit', async (event, currentCount) => {
 
 ipcMain.handle('open-payment-page', async () => {
     try {
-        // Use PayPal simple link with email instead of PayPal.me (PayPal.me requires business account)
-        // /hub/go/snapaway → redirect do servidor para o simple PayPal link do app
-        const paymentUrl = 'https://edenware.app/hub/go/snapaway';
+        // The web checkout is the only payment surface (PayPal + Mercado Pago,
+        // card, and the server-side price). /hub/go/:appId is a raw PayPal
+        // link and must not be used here.
+        const locale = lang.getUserLanguage() || 'en';
+        const paymentUrl = `https://edenware.app/hub/pay/snapaway?lang=${encodeURIComponent(locale)}`;
         await shell.openExternal(paymentUrl);
-        return { success: true };
+        return { success: true, url: paymentUrl };
     } catch (error) {
         console.error('[MAIN] Error opening payment page:', error);
         return { success: false, message: 'Failed to open payment page' };
+    }
+});
+
+ipcMain.handle('license-stored-key', () => {
+    try {
+        return { success: true, licenseKey: licenseManager.getStoredLicenseKey() };
+    } catch (error) {
+        console.error('[MAIN] Error reading stored license key:', error);
+        return { success: false, licenseKey: null };
+    }
+});
+
+ipcMain.handle('license-payment-receipt', async (event, licenseKey) => {
+    try {
+        const key = licenseManager.sanitizeLicenseKey(licenseKey) || licenseManager.getStoredLicenseKey();
+        if (!key) {
+            return { success: false, message: 'No license key available' };
+        }
+        const receipt = await licenseManager.fetchPaymentReceipt(key);
+        return { ...receipt, licenseKey: key };
+    } catch (error) {
+        console.error('[MAIN] Error fetching payment receipt:', error);
+        return { success: false, message: 'Could not reach the license server' };
+    }
+});
+
+ipcMain.handle('open-account-portal', async () => {
+    try {
+        await shell.openExternal(licenseManager.getAccountPortalUrl());
+        return { success: true };
+    } catch (error) {
+        console.error('[MAIN] Error opening account portal:', error);
+        return { success: false, message: 'Failed to open the account page' };
+    }
+});
+
+ipcMain.handle('open-store-support-mail', async (event, payload) => {
+    try {
+        const incoming = payload && typeof payload === 'object' ? payload : {};
+        // The panel sends the raw Store result nested under `diagnostic`.
+        const details = incoming.diagnostic && typeof incoming.diagnostic === 'object'
+            ? { ...incoming.diagnostic, subject: incoming.subject }
+            : incoming;
+        const subject = details.subject || `SnapAway Pro - Microsoft Store purchase not activated (v${app.getVersion()})`;
+        const bodyLines = [
+            'Describe here what happened (optional).',
+            '',
+            '--- diagnostic (do not remove) ---',
+            `app_version: ${app.getVersion()}`,
+            `store_product_id: ${details.productId || 'unknown'}`,
+            `store_status: ${details.status || 'unknown'}`,
+            `store_user_id: ${details.storeContextUserId || 'unknown'}`,
+            `store_context_valid: ${details.storeContextUserValid === undefined ? 'unknown' : details.storeContextUserValid}`,
+            `licensed_products: ${Array.isArray(details.licensedProductIds) ? details.licensedProductIds.join(',') : 'unknown'}`,
+            `machine_id: ${licenseManager.getMachineId()}`,
+            `timestamp: ${new Date().toISOString()}`
+        ];
+        const url = `mailto:contact@edenware.app?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(bodyLines.join('\n'))}`;
+        await shell.openExternal(url);
+        return { success: true };
+    } catch (error) {
+        console.error('[MAIN] Error opening support mail:', error);
+        return { success: false, message: 'Failed to open the e-mail app' };
     }
 });
 
