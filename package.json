@@ -23,7 +23,7 @@
     "test:accelerator": "node scripts/test-accelerator.mjs",
     "test:version-compare": "node scripts/test-version-compare.js",
     "test:hidden-explorer": "node scripts/test-hidden-explorer.js",
-    "test:window-recovery:electron": "electron scripts/test-window-recovery-electron.js",
+    "test:window-recovery:electron": "set \"ELECTRON_RUN_AS_NODE=\" && electron scripts/test-window-recovery-electron.js",
     "test": "npm run test:window-eligibility && npm run test:transition-trace && npm run test:zero-area-windows && npm run test:pro-upsell && npm run test:telemetry-log && npm run test:languages && npm run test:accelerator && npm run test:version-compare && npm run test:hidden-explorer",
     "symbols:upload": "node scripts/upload-native-symbols.js",
     "build": "electron-vite build && npm run clean:nodeexe:out && npm run copy-tray-icons && npm run copy:nodeexe:out",

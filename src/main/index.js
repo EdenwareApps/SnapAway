@@ -6371,8 +6371,9 @@ app.on('child-process-gone', (event, details) => {
 });
 
 app.on('render-process-gone', (event, webContents, details) => {
-    const recoveryStatus = recoverRenderer(webContents, details);
-    const payload = Object.assign(getCrashDiagnostics(details), { recoveryStatus });
+    const rendererDetails = Object.assign({}, details || {}, { type: 'renderer' });
+    const recoveryStatus = recoverRenderer(webContents, rendererDetails);
+    const payload = Object.assign(getCrashDiagnostics(rendererDetails), { recoveryStatus });
     console.error('[MAIN] app render-process-gone:', payload);
     appendIapTrace('app.render-process-gone', payload);
     if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {

@@ -387,6 +387,30 @@ public:
     } catch (...) {
       isOwned_ = false;
     }
+
+    // Some Store purchases are represented in the user's collection rather
+    // than AppLicense.AddOnLicenses. Keep this check aligned with
+    // GetLicenseInfoWorker, which already uses this fallback to recognize Pro.
+    if (!isOwned_) {
+      try {
+        auto productKinds = CreateStoreProductKinds();
+        auto storeIds = single_threaded_vector<hstring>();
+        std::wstring productW(productId_.begin(), productId_.end());
+        storeIds.Append(hstring(productW));
+        auto productsResult = storeContext.GetStoreProductsAsync(productKinds, storeIds).get();
+        if (productsResult && productsResult.Products().Size() > 0) {
+          for (auto pair : productsResult.Products()) {
+            if (pair.Value().IsInUserCollection()) {
+              isOwned_ = true;
+              break;
+            }
+          }
+        }
+      } catch (...) {
+        // Preserve the add-on license result if the catalog fallback is
+        // unavailable (for example while offline).
+      }
+    }
   }
 
   void OnOK() override {
