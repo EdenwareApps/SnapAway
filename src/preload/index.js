@@ -238,6 +238,7 @@ contextBridge.exposeInMainWorld('api', {
   onWindowMaximizedChanged: callback => ipcRenderer.on('window-maximized-changed', callback),
   hideSpecificWindow: hwnd => ipcRenderer.invoke('hide-specific-window', hwnd),
   showSpecificWindow: hwnd => ipcRenderer.invoke('show-specific-window', hwnd),
+  focusWindow: hwnd => ipcRenderer.invoke('focus-window', hwnd),
   setMaskChar: charOrHTMLEntity => ipcRenderer.invoke('set-mask-char', charOrHTMLEntity),
   onUpdateNotificationBadge: callback => ipcRenderer.on('update-notification-badge', callback),
   // License system APIs

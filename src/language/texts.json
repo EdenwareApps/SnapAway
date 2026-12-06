@@ -2561,7 +2561,7 @@
     "TOAST_NO_TARGET": "Nenhuma janela selecionada ainda — escolha uma na lista.",
     "ONBOARDING_NEXT": "Avançar",
     "ONBOARDING_FINISH": "Começar a usar o SnapAway",
-    "ONBOARDING_PRESS_KEY": "Pressione {0} agora. Esta janela precisa estar em foco.",
+    "ONBOARDING_PRESS_KEY": "Mantenha o SnapAway em foco e pressione {0}. A janela selecionada será ocultada ou restaurada.",
     "ONBOARDING_READY": "Tudo pronto! O SnapAway já pode ser usado."
   },
   "ru": {

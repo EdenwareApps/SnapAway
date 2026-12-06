@@ -18,6 +18,7 @@
     "fontSize": "medium",
     "theme": "auto",
     "firstRun": true,
+    "firstRunResetAt": null,
     "maskChar": "&middot;",
     "mainWindowSize": {"width": 640, "height": 550},
     "mainWindowPosition": null,

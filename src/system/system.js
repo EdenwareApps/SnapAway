@@ -1,6 +1,7 @@
 const path = require('path');
 const config = require('../config/config.js');
 const xsystem = require('../x-system/win32-support.js');
+const windowRecovery = require('./window-recovery');
 const { evaluateWindowEligibility, isBlockedWindowClass, describeWindow, isWindowDiagnosticsEnabled } = require('../shared/window-eligibility');
 const { createTransitionTrace, markTransitionStep, markTransitionWindow, logTransitionTrace } = require('../shared/window-transition-trace');
 const { collectHiddenExplorerWindowKeys, normalizeHwndKey } = require('../shared/hidden-explorer');
@@ -1076,6 +1077,12 @@ async function hideWindows(trace = null) {
 			return;
 		}
 		if (!isWindowHidden(win.hwnd)) {
+			const recovery = windowRecovery.remember(win.hwnd);
+			if (recovery !== 'recorded') {
+				if (recovery === 'access-denied') elevated.push(win.hwnd);
+				markTransitionWindow(trace, win.hwnd, win.process, 'recovery-unavailable');
+				return;
+			}
 			hiddenWindowZOrder.set(win.hwnd, zOrderSnapshot.get(win.hwnd) ?? Number.MAX_SAFE_INTEGER);
 			if (processManager.isHungAppWindow(win.hwnd)) {
 				queue.push(win.hwnd);
@@ -1087,6 +1094,7 @@ async function hideWindows(trace = null) {
 				// processo elevado (ex.: Roblox/Discord rodando como admin), o
 				// que mantém a presença na barra de tarefas/bandeja.
 				if (processManager.isWindowVisible(win.hwnd)) {
+					windowRecovery.forgetIfVisible(win.hwnd);
 					console.warn(`[SYSTEM] Window ${win.hwnd} (${win.process}) still visible after SW_HIDE — likely elevated process; reporting for elevated hide`);
 					hiddenWindowZOrder.delete(win.hwnd);
 					elevated.push(win.hwnd);
@@ -1155,11 +1163,18 @@ async function hideSpecificWindow(hwndStr, trace = null) {
 			markTransitionWindow(trace, hwndStr, '', 'queued-hung');
 			return { success: false, message: 'Window is hung', code: 'WINDOW_HUNG' };
 		} else {
+			const recovery = windowRecovery.remember(hwndStr);
+			if (recovery !== 'recorded') {
+				return recovery === 'access-denied'
+					? { success: false, requiresElevation: true, code: 'ELEVATION_REQUIRED' }
+					: { success: false, message: 'Could not save window recovery state', code: 'RECOVERY_UNAVAILABLE' };
+			}
 			processManager.showWindow(hwndStr, WindowConstants.SW_HIDE);
 			// Verificação real (fix 1.1.2): o retorno de ShowWindow indica o estado
 			// ANTERIOR da janela, não o sucesso do hide. Checamos a visibilidade
 			// após a chamada para detectar falhas (ex.: processo elevado).
 			if (processManager.isWindowVisible(hwndStr)) {
+				windowRecovery.forgetIfVisible(hwndStr);
 				console.warn(`[SYSTEM] Window ${hwndStr} still visible after SW_HIDE — failed to hide`);
 				markTransitionWindow(trace, hwndStr, '', 'elevated-pending');
 				return {
@@ -1172,7 +1187,7 @@ async function hideSpecificWindow(hwndStr, trace = null) {
 
 			// Adicionar à lista de janelas ocultas se não estiver já
 			if (!config.hiddenWindows.includes(hwndStr)) {
-				config.hiddenWindows.push(hwndStr);
+				config.hiddenWindows = [...config.hiddenWindows, hwndStr];
 			}
 
 			// Track hidden window for notification badge
@@ -1201,12 +1216,12 @@ async function markElevatedHidden(hwndStr) {
 	// normal não consegue ocultá-la). Chamado pelo main process após o
 	// runElevatedAction('hide-window') ter sucesso (fix 1.1.2).
 	try {
-		if (!hwndStr || !processManager.isWindow(hwndStr)) {
+		if (!hwndStr || !processManager.isWindow(hwndStr) || processManager.isWindowVisible(hwndStr)) {
 			console.warn(`[SYSTEM] markElevatedHidden: invalid HWND ${hwndStr}`);
 			return false;
 		}
 		if (!config.hiddenWindows.includes(hwndStr)) {
-			config.hiddenWindows.push(hwndStr);
+			config.hiddenWindows = [...config.hiddenWindows, hwndStr];
 		}
 		addHiddenWindow(hwndStr);
 		if (config.muteWindows) {
@@ -1220,6 +1235,11 @@ async function markElevatedHidden(hwndStr) {
 		console.error('[SYSTEM] Error marking elevated window hidden:', error);
 		return false;
 	}
+}
+
+function needsElevatedWindowRestore(hwndStr) {
+	return Array.isArray(config.hiddenWindows) && config.hiddenWindows.includes(hwndStr) &&
+		isRestorableWindow(hwndStr) && !processManager.isWindowVisible(hwndStr);
 }
 
 async function showSpecificWindow(hwndStr) {
@@ -1237,6 +1257,8 @@ async function showSpecificWindow(hwndStr) {
 		}
 
 		processManager.showWindow(hwndStr, WindowConstants.SW_SHOWNA);
+		if (!processManager.isWindowVisible(hwndStr)) return false;
+		windowRecovery.forgetIfVisible(hwndStr);
 
 		// Remove from hidden tracking lists
 		config.hiddenWindows = config.hiddenWindows.filter(h => h !== hwndStr);
@@ -1262,7 +1284,8 @@ async function showWindows(trace = null) {
 	if (ownsTrace) trace = createTransitionTrace('show', 'system');
 	console.log('[SYSTEM] showWindows entry: config.hiddenWindows =', JSON.stringify(config.hiddenWindows));
 	const queue = [];
-	config.hiddenWindows.forEach(hwndStr => {
+	const trackedAtStart = new Set(config.hiddenWindows);
+	trackedAtStart.forEach(hwndStr => {
 		// Only tracked windows that are still real targets: a stale entry must
 		// never resurrect an auxiliary/hidden-by-itself window.
 		if (isRestorableWindow(hwndStr)) {
@@ -1271,7 +1294,6 @@ async function showWindows(trace = null) {
 			console.log(`[SYSTEM] Dropping non-restorable hwnd from tracking: ${hwndStr}`);
 		}
 	});
-	config.hiddenWindows = [];
 	
 	// Passe de recuperação: só devolve à tela o que o SnapAway ocultou.
 	// config.hiddenWindows (acima) cobre o que foi ocultado em sessões
@@ -1313,7 +1335,12 @@ async function showWindows(trace = null) {
 		return processManager.isWindow(hwndStr) && !processManager.isWindowVisible(hwndStr);
 	});
 	const stillHiddenSet = new Set(stillHidden);
+	config.hiddenWindows = [...new Set([
+		...config.hiddenWindows.filter(hwnd => !trackedAtStart.has(hwnd)),
+		...stillHidden
+	])];
 	for (const hwndStr of dedupedQueue) {
+		windowRecovery.forgetIfVisible(hwndStr);
 		markTransitionWindow(trace, hwndStr, '', stillHiddenSet.has(hwndStr) ? 'still-hidden' : 'shown');
 	}
 
@@ -1323,9 +1350,6 @@ async function showWindows(trace = null) {
 	// Re-track janelas que não puderam ser restauradas para não serem perdidas.
 	if (stillHidden.length > 0) {
 		stillHidden.forEach(hwndStr => {
-			if (!config.hiddenWindows.includes(hwndStr)) {
-				config.hiddenWindows.push(hwndStr);
-			}
 			addHiddenWindow(hwndStr);
 		});
 	}
@@ -1457,6 +1481,7 @@ module.exports = {
 	hideWindows,
 	hideSpecificWindow,
 	showSpecificWindow,
+	needsElevatedWindowRestore,
 	showWindows,
 	updateConfig,
 	events,
@@ -1473,6 +1498,7 @@ module.exports = {
 	unmuteWindowAudio,
 	hasActiveAudioSession,
 	cleanupOrphanedHiddenWindows,
+	recoverHiddenWindows: windowRecovery.recover,
 	getHiddenWindowsCount: updateNotificationBadge,
 	clearProcessedExecutablesCache,
 	registerWindow,

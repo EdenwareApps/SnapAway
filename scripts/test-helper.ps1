@@ -1,7 +1,8 @@
 # test-helper.ps1
 # Testa o SnapAwayHelper.exe localmente com uma ação dummy e grava o resultado
 
-$helperExe = "J:\Github\SnapAway\src\helper\SnapAwayHelper.exe"
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$helperExe = Join-Path $projectRoot 'src\helper\SnapAwayHelper.exe'
 if (-not (Test-Path $helperExe)) {
     Write-Error "Helper não encontrado: $helperExe"
     exit 1
@@ -12,8 +13,7 @@ $payloadBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($paylo
 $resultFile = "$env:TEMP\snapaway-helper-result.json"
 if (Test-Path $resultFile) { Remove-Item $resultFile -Force }
 
-$cmd = "& '$helperExe' --payloadBase64 '$payloadBase64' --resultFile '$resultFile'"
-Invoke-Expression $cmd
+& $helperExe --payloadBase64 $payloadBase64 --resultFile $resultFile
 
 Start-Sleep -Seconds 1
 if (-not (Test-Path $resultFile)) {

@@ -1,4 +1,12 @@
 ﻿const { app, BrowserWindow, dialog, globalShortcut, ipcMain, session, shell, Menu, Tray, screen, protocol, nativeImage, nativeTheme } = require('electron');
+const { splitElevatedWindowResult } = require('./elevated-window-result');
+const locked = app.requestSingleInstanceLock();
+if (!locked) {
+    app.exit(0);
+    process.exit(0);
+}
+require('./startup-recovery').armStartupRecovery(app);
+
 // koffi is a production dependency (window enumeration uses it too).
 // Wrapped in try/catch only for resilience in edge cases.
 let koffi = null;
@@ -139,9 +147,27 @@ console.log('[MAIN] after require xsystem');
 console.log('[MAIN] before require config');
 const config = require('../config/config.js');
 console.log('[MAIN] after require config');
+// mtime do config.json no boot: o proxy de config grava o arquivo na primeira
+// atribuição (idioma etc.), então a detecção de reinstalação precisa deste
+// snapshot para comparar com a criação do LocalState do pacote.
+const configMtimeAtBootMs = (() => {
+  try {
+    const instance = config.instance;
+    const candidates = [instance.mainPath, instance.backupPath];
+    for (const candidate of candidates) {
+      if (candidate && fs.existsSync(candidate)) {
+        return fs.statSync(candidate).mtimeMs;
+      }
+    }
+  } catch (error) {
+    console.warn('[MAIN] Could not stat config file at boot:', error && error.message);
+  }
+  return null;
+})();
 const defaults = require('../config/defaults.json');
 const storeProducts = require('../config/store-products.json');
 const defaultStoreIapProductId = storeProducts?.store?.products?.Pro?.id || '9NNLVZPCLLTZ';
+const { parsePackageFullNameFromExecPath, syncInstallMarker } = require('./store-install-state.js');
 const storeInstallContext = getStoreInstallContext();
 telemetry.initMainTelemetry(app, {
   gpuPolicyFlags,
@@ -150,6 +176,9 @@ telemetry.initMainTelemetry(app, {
   startupMode: process.env.SNAPAWAY_SAFE_MODE === '1' ? 'safe' : 'normal',
   screen
 });
+if (gpuPolicyFlags.fallbackTier > 0) {
+    telemetry.addDiagnosticBreadcrumb('app.gpu-fallback.applied', gpuPolicy.getGpuPolicySnapshot(app), { persist: true });
+}
 
 process.on('uncaughtException', (error) => {
   console.error('[MAIN] uncaughtException:', error);
@@ -240,6 +269,50 @@ function getStoreInstallContext() {
         hasPackageIdentity,
         packageFamilyName: effectiveFamilyName || null
     };
+}
+
+// Reinstalação pela Store (desinstalar + instalar) precisa mostrar o wizard de
+// novo, mas atualização automática não pode. O marcador de instalação vive no
+// LocalState do pacote: o Windows apaga no uninstall e preserva nos updates.
+function applyStoreReinstallFirstRunReset() {
+    const storeContext = getStoreInstallContext();
+    if (!storeContext.isStoreInstall) {
+        // Instalador NSIS já apaga tudo no uninstall (deleteAppDataOnUninstall).
+        return;
+    }
+
+    const packageFamilyName = storeContext.packageFamilyName
+        || (parsePackageFullNameFromExecPath(process.execPath) || {}).packageFamilyName;
+
+    const result = syncInstallMarker({
+        packageFamilyName,
+        localAppData: process.env.LOCALAPPDATA,
+        version: app.getVersion ? app.getVersion() : manifest.version,
+        configPath: config.instance ? config.instance.mainPath : path.join(config.paths.data, 'config.json'),
+        configModifiedAtMs: configMtimeAtBootMs
+    });
+
+    if (!result.supported) {
+        console.warn('[MAIN] Store install marker skipped:', result.reason || 'unknown');
+        return;
+    }
+
+    if (!result.freshInstall) {
+        return;
+    }
+
+    console.log('[MAIN] Store reinstall detected (package LocalState was recreated) - onboarding enabled again');
+    // Marca que o firstRun foi reativado por reinstalação: o renderer usa isso
+    // para ignorar a heurística de "usuário antigo com filtros".
+    config.firstRun = true;
+    config.firstRunResetAt = new Date().toISOString();
+    try {
+        captureOnboardingTelemetry('onboarding.reset.store-reinstall', {
+            version: app.getVersion ? app.getVersion() : null
+        });
+    } catch (error) {
+        console.warn('[MAIN] Could not track store reinstall reset:', error && error.message);
+    }
 }
 
 const STARTUP_TASK_ID = 'SnapAway';
@@ -827,41 +900,20 @@ async function runElevatedActionOneShot(action, params = {}) {
 async function handleElevatedBatchHide(hwnds, trace = null) {
     if (!Array.isArray(hwnds) || hwnds.length === 0) return { succeeded: [], failed: [] };
     try {
-        // Vai DIRETO ao UAC — o próprio prompt de elevação é a confirmação.
-        // Sem diálogo de confirmação do app (fix 1.1.2).
-        const decimalHwnds = hwnds.map(h => hwndToDecimalString(h)).join(',');
-        const elevatedResult = await runElevatedAction('hide-window', { hwnds: decimalHwnds });
-        const failed = (elevatedResult && Array.isArray(elevatedResult.failed))
-            ? new Set(elevatedResult.failed.map(f => String(f)))
-            : new Set();
-        // Só as janelas efetivamente ocultadas recebem o bookkeeping; as que
-        // falharam permanecem visíveis e não são marcadas como ocultas.
-        const succeeded = hwnds.filter(h => {
-            const dec = String(hwndToDecimalString(h));
-            return !failed.has(dec) && !failed.has(String(h));
-        });
-        for (const hwndStr of succeeded) {
-            await system.markElevatedHidden(hwndStr);
+        const result = await runElevatedAction('hide-window', { hwnds: hwnds.join(',') });
+        const reported = splitElevatedWindowResult(hwnds, result, 'HIDE_FAILED', hwndToDecimalString);
+        const succeeded = [];
+        const failed = [...reported.failed];
+        for (const hwnd of reported.succeeded) {
+            if (await system.markElevatedHidden(hwnd)) succeeded.push(hwnd);
+            else failed.push(hwnd);
         }
-        if (succeeded.length > 0) {
-            console.log('[MAIN] Elevated batch hide succeeded for', succeeded.length, 'of', hwnds.length, 'window(s)');
-        }
-        if (failed.size > 0) {
-            console.warn('[MAIN] Elevated batch hide failed for', failed.size, 'window(s):', Array.from(failed).join(','));
-        }
-        for (const hwndStr of succeeded) {
-            markTransitionWindow(trace, hwndStr, '', 'elevated-hidden');
-        }
-        for (const hwndStr of hwnds) {
-            const dec = String(hwndToDecimalString(hwndStr));
-            if (failed.has(dec) || failed.has(String(hwndStr))) {
-                markTransitionWindow(trace, hwndStr, '', 'elevated-failed');
-            }
-        }
-        return { succeeded, failed: Array.from(failed) };
+        for (const hwnd of succeeded) markTransitionWindow(trace, hwnd, '', 'elevated-hidden');
+        for (const hwnd of failed) markTransitionWindow(trace, hwnd, '', 'elevated-hide-failed');
+        return { succeeded, failed, result };
     } catch (error) {
-        console.error('[MAIN] Error during elevated batch hide:', error);
-        return { succeeded: [], failed: [] };
+        console.error('[MAIN] Elevated hide failed:', error);
+        return { succeeded: [], failed: hwnds };
     }
 }
 
@@ -870,39 +922,20 @@ async function handleElevatedBatchHide(hwnds, trace = null) {
 async function handleElevatedBatchShow(hwnds, trace = null) {
     if (!Array.isArray(hwnds) || hwnds.length === 0) return { succeeded: [], failed: [] };
     try {
-        const decimalHwnds = hwnds.map(h => hwndToDecimalString(h)).join(',');
-        const elevatedResult = await runElevatedAction('show-window', { hwnds: decimalHwnds });
-        const failed = (elevatedResult && Array.isArray(elevatedResult.failed))
-            ? new Set(elevatedResult.failed.map(f => String(f)))
-            : new Set();
-        // Só finaliza o bookkeeping das janelas efetivamente restauradas; as
-        // que falharam permanecem rastreadas para uma nova tentativa.
-        const succeeded = hwnds.filter(h => {
-            const dec = String(hwndToDecimalString(h));
-            return !failed.has(dec) && !failed.has(String(h));
-        });
-        for (const hwndStr of succeeded) {
-            await system.showSpecificWindow(hwndStr);
+        const result = await runElevatedAction('show-window', { hwnds: hwnds.join(',') });
+        const reported = splitElevatedWindowResult(hwnds, result, 'SHOW_FAILED', hwndToDecimalString);
+        const succeeded = [];
+        const failed = [...reported.failed];
+        for (const hwnd of reported.succeeded) {
+            if (await system.showSpecificWindow(hwnd)) succeeded.push(hwnd);
+            else failed.push(hwnd);
         }
-        if (succeeded.length > 0) {
-            console.log('[MAIN] Elevated batch show succeeded for', succeeded.length, 'of', hwnds.length, 'window(s)');
-        }
-        if (failed.size > 0) {
-            console.warn('[MAIN] Elevated batch show failed for', failed.size, 'window(s):', Array.from(failed).join(','));
-        }
-        for (const hwndStr of succeeded) {
-            markTransitionWindow(trace, hwndStr, '', 'elevated-shown');
-        }
-        for (const hwndStr of hwnds) {
-            const dec = String(hwndToDecimalString(hwndStr));
-            if (failed.has(dec) || failed.has(String(hwndStr))) {
-                markTransitionWindow(trace, hwndStr, '', 'elevated-show-failed');
-            }
-        }
-        return { succeeded, failed: Array.from(failed) };
+        for (const hwnd of succeeded) markTransitionWindow(trace, hwnd, '', 'elevated-shown');
+        for (const hwnd of failed) markTransitionWindow(trace, hwnd, '', 'elevated-show-failed');
+        return { succeeded, failed, result };
     } catch (error) {
-        console.error('[MAIN] Error during elevated batch show:', error);
-        return { succeeded: [], failed: [] };
+        console.error('[MAIN] Elevated show failed:', error);
+        return { succeeded: [], failed: hwnds };
     }
 }
 
@@ -1013,6 +1046,9 @@ function shouldRestoreFloatModeAfterHide() {
 const licenseManager = require('../license/license.js');
 const iconProcessor = require('../cloak/icon-processor.js');
 const iapModule = require('../iap/index.js');
+iapModule.setOperationLogger(details => {
+    telemetry.addDiagnosticBreadcrumb('iap.operation', details, { persist: true });
+});
 const retention = require('./retention');
 const reviewPrompt = require('./review-prompt');
 const proUpsell = require('./pro-upsell');
@@ -1571,12 +1607,7 @@ process.on('SIGTERM', () => {
     appendIapTrace('process.sigterm', null);
 });
 
-const locked = app.requestSingleInstanceLock();
-if (!locked) {
-    console.log('Another instance is already running');
-    app.quit();
-    process.exit(0);
-}
+system.recoverHiddenWindows();
 
 app.on('second-instance', (event, commandLine, workingDirectory) => {
     console.log('[MAIN] Second instance detected - current state:', global.currentState, 'UI mode:', global.uiMode);
@@ -2362,9 +2393,9 @@ async function handleOverlayClick(hwndStr) {
         const hideResult = await system.enableHideState(hwndStr)
         if (hideResult && hideResult.requiresElevation) {
             console.log('[OVERLAY] target window requires elevation to hide, elevating');
-            const elevatedResult = await runElevatedAction('hide-window', { hwnd: hwndStr });
-            if (!elevatedResult || !elevatedResult.success) {
-                console.warn('[OVERLAY] elevated hide failed:', elevatedResult && elevatedResult.message ? elevatedResult.message : 'unknown');
+            const { succeeded, result } = await handleElevatedBatchHide([hwndStr]);
+            if (!succeeded.length) {
+                console.warn('[OVERLAY] elevated hide failed:', result?.message || 'unknown');
             }
         }
     } catch (error) {
@@ -2387,7 +2418,7 @@ async function handleOverlayClick(hwndStr) {
 }
 
 function startTitlebarOverlay() {
-    if (process.platform !== 'win32') return
+    if (process.platform !== 'win32' || process.env.SNAPAWAY_SAFE_MODE === '1') return
     // Opt-in explícito: o padrão é desligado, então só uma config `true` liga.
     if (config.showTitlebarOverlay !== true) {
         console.log('[OVERLAY] disabled by config')
@@ -3901,6 +3932,17 @@ ipcMain.handle('icon-failure', (event, process, src) => system.iconFailure(proce
 ipcMain.handle('hash-pin', (event, pin) => hashPin(pin));
 ipcMain.handle('get-language', () => lang.toObject());
 ipcMain.handle('get-languages', () => lang.availableLanguages());
+ipcMain.handle('focus-window', (event, hwnd) => {
+    const focused = system.focusWindow ? system.focusWindow(hwnd) : true;
+    // Restore/raise the selected app first, then return SnapAway to the front.
+    // The target stays visible directly behind the wizard, and the renderer
+    // keeps keyboard focus for the guided shortcut practice.
+    if (focused && global.window && !global.window.isDestroyed()) {
+        global.window.show();
+        global.window.focus();
+    }
+    return focused;
+});
 ipcMain.handle('get-processes', async (event, includeHidden = false) => {
     // By default, use config.hideSystemWindows; allow callers to override when needed
     const skipHiddenWindows = includeHidden ? false : config.hideSystemWindows;
@@ -4399,14 +4441,15 @@ ipcMain.on('update-config', (event, newConfig) => updateConfig(newConfig));
 ipcMain.handle('hide-specific-window', async (event, hwnd) => {
     try {
         console.log('[MAIN] Hiding specific window with HWND:', hwnd);
-        const result = await system.hideSpecificWindow(hwnd);
+        let result = await system.hideSpecificWindow(hwnd);
         if (result && result.requiresElevation) {
             // Go straight to the elevated helper — the UAC prompt is the
             // confirmation; an extra "ask admin?" dialog only slows down hiding.
-            const elevatedResult = await runElevatedAction('hide-window', { hwnd });
-            if (!elevatedResult || !elevatedResult.success) {
-                return elevatedResult || { success: false, code: 'HELPER_FAILED', message: 'Helper elevado não conseguiu ocultar a janela.' };
+            const { succeeded, result: elevatedResult } = await handleElevatedBatchHide([hwnd]);
+            if (!succeeded.length) {
+                return { success: false, code: elevatedResult?.code || elevatedResult?.error || 'HELPER_FAILED', message: elevatedResult?.message };
             }
+            result = { success: true };
         }
         // Update notification badge after hiding specific window
         updateNotificationBadge();
@@ -4420,7 +4463,11 @@ ipcMain.handle('hide-specific-window', async (event, hwnd) => {
 ipcMain.handle('show-specific-window', async (event, hwnd) => {
     try {
         console.log('[MAIN] Showing specific window with HWND:', hwnd);
-        const result = await system.showSpecificWindow(hwnd);
+        let result = await system.showSpecificWindow(hwnd);
+        if (!result && system.needsElevatedWindowRestore(hwnd)) {
+            const { succeeded } = await handleElevatedBatchShow([hwnd]);
+            result = succeeded.length === 1;
+        }
         // Update notification badge after showing specific window
         updateNotificationBadge();
         return result;
@@ -5432,6 +5479,11 @@ app.on('ready', () => {
 
 app.whenReady().then(async () => {
     console.log('[MAIN] app.whenReady callback entered');
+    try {
+        applyStoreReinstallFirstRunReset();
+    } catch (error) {
+        console.warn('[MAIN] Store reinstall check failed:', error && error.stack ? error.stack : error);
+    }
     detectAndSetLanguage();
     if (process.platform === 'win32') {
         try {
@@ -6112,6 +6164,7 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', (event) => {
+    app.isQuiting = true;
     stopTitlebarOverlay()
     stopElevatedHelperServer()
 
@@ -6184,23 +6237,28 @@ function recordGpuCrashForFallback(source) {
     }
 
     try {
+        gpuHealthyRunTimer.refresh();
         const shouldRelaunch = gpuPolicy.recordGpuCrash(app, source);
         if (shouldRelaunch) {
             console.warn('[GPU FALLBACK] Relaunching app to apply GPU fallback.');
-            appendIapTrace('app.gpu-fallback.activated', gpuPolicy.getGpuPolicySnapshot(app));
+            const fallbackDetails = {
+                source,
+                ...gpuPolicy.getGpuPolicySnapshot(app)
+            };
+            appendIapTrace('app.gpu-fallback.activated', fallbackDetails);
+            telemetry.addDiagnosticBreadcrumb('app.gpu-fallback.activated', fallbackDetails, { persist: true });
             app.isQuiting = true;
             app.relaunch();
             setImmediate(() => app.quit());
         }
+        return shouldRelaunch;
     } catch (err) {
         console.warn('[GPU FALLBACK] Failed to record GPU crash:', err && err.message ? err.message : err);
     }
 }
 
-// Sessão saudável (sem crash de GPU) → zera a série de crashes, para um crash
-// isolado no futuro não cair direto no fallback. `unref()` para não segurar o
-// processo vivo só por causa deste timer.
-const GPU_HEALTHY_RUN_MS = 60 * 1000;
+// Keep the streak across the Chromium GPU crash window.
+const GPU_HEALTHY_RUN_MS = 3 * 60 * 1000;
 const gpuHealthyRunTimer = setTimeout(() => {
     try {
         if (gpuPolicy.noteHealthyRun(app)) {
@@ -6228,18 +6286,19 @@ app.on('child-process-gone', (event, details) => {
     // Contexto do fallback junto do crash de GPU: mostra em qual degrau a
     // máquina estava e quantos crashes de boot já aconteceram (ver gpu-policy.js).
     const childGonePayload = (details && details.type === 'GPU')
-        ? Object.assign({}, details, { gpuPolicy: gpuPolicy.getGpuPolicySnapshot(app) })
+        ? Object.assign({}, details, {
+            gpuPolicy: gpuPolicy.getGpuPolicySnapshot(app),
+            fallbackAppliedAtStartup: gpuPolicyFlags.fallbackTier > 0
+        })
         : (details || null);
+    // Fonte primária da contagem: este evento sempre traz reason/exitCode.
+    if (details && details.type === 'GPU' && ['crashed', 'abnormal-exit', 'oom'].includes(details.reason)) {
+        childGonePayload.fallbackRelaunchScheduled = recordGpuCrashForFallback('child-process-gone') === true;
+    }
     console.error('[MAIN] child-process-gone:', childGonePayload);
     appendIapTrace('app.child-process-gone', childGonePayload);
     if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
         telemetry.captureTelemetryEvent('app.child-process-gone', childGonePayload);
-    }
-
-    // Fonte primária da contagem: `gpu-process-crashed` é deprecado no Electron
-    // e pode parar de disparar; este evento sempre traz reason/exitCode.
-    if (details && details.type === 'GPU' && details.reason === 'crashed') {
-        recordGpuCrashForFallback('child-process-gone');
     }
 });
 

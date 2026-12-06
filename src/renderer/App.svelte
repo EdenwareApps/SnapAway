@@ -67,6 +67,7 @@
   let onboardingMisses = 0;
   let shortcutsPausedForOnboarding = false;
   let onboardingDemoHidden = false;
+  let onboardingWindowStatus = '';
   let toast = null;
   let toastTimer = null;
   let toastSeq = 0;
@@ -137,14 +138,10 @@
     isFirstRun = false;
     // Nunca deixar os atalhos pausados para trás (ver beginOnboardingPractice).
     endOnboardingPractice();
-    try {
-      localStorage.setItem('snapawayFirstRun', 'false');
-    } catch (error) {
-      console.warn('[App.svelte] Could not write first run flag to localStorage:', error);
-    }
     config.firstRun = false;
+    config.firstRunResetAt = null;
     if (window.api && window.api.updateConfig) {
-      window.api.updateConfig({ firstRun: false });
+      window.api.updateConfig({ firstRun: false, firstRunResetAt: null });
     }
     if (window.api && window.api.trackEvent) {
       window.api.trackEvent('onboarding_completed', { step: onboardingStep });
@@ -170,9 +167,16 @@
     // A janela-alvo pode ter sido ocultada de verdade no passo 2: nunca deixar
     // o usuário com a janela dele escondida ao sair da prática.
     if (onboardingDemoHidden) {
-      onboardingDemoHidden = false;
       try {
-        await showMatchingWindows(onboardingTarget);
+        const restored = await showMatchingWindows(onboardingTarget);
+        const focused = restored && window.api && window.api.focusWindow
+          ? await window.api.focusWindow(onboardingTarget.hwnd)
+          : restored;
+        const visibleAgain = restored && focused;
+        onboardingDemoHidden = !visibleAgain;
+        onboardingWindowStatus = visibleAgain
+          ? 'Janela restaurada e visível novamente.'
+          : 'O atalho foi reconhecido, mas não foi possível confirmar a restauração da janela.';
       } catch (error) {
         console.warn('[App.svelte] Could not restore the onboarding target window:', error);
       }
@@ -245,6 +249,14 @@
   async function confirmOnboardingTarget() {
     if (!onboardingTarget) return;
     const target = onboardingTarget;
+    onboardingWindowStatus = '';
+    if (window.api && window.api.focusWindow) {
+      const focused = await window.api.focusWindow(target.hwnd);
+      if (!focused) {
+        onboardingWindowStatus = 'Não foi possível trazer a janela escolhida para a frente. Se ela estiver aberta, restaure-a e tente selecionar novamente.';
+        return;
+      }
+    }
     await beginOnboardingPractice();
     await addFilter(target);
     const added = (config.filters || []).some((filter) => filter.value == target.value && filter.type == target.type);
@@ -274,8 +286,12 @@
         onboardingStep = 3;
         // O atalho global está pausado, então a tecla não oculta nada por si
         // só: escondemos a janela-alvo aqui para a pessoa ver o efeito real.
-        onboardingDemoHidden = true;
-        hideMatchingWindows(onboardingTarget);
+        onboardingWindowStatus = 'Ocultando a janela escolhida…';
+        const hidden = await hideMatchingWindows(onboardingTarget);
+        onboardingDemoHidden = hidden;
+        onboardingWindowStatus = hidden
+          ? 'Janela ocultada. Agora ela não aparece na tela; pressione o atalho de restaurar para trazê-la de volta.'
+          : 'Não foi possível ocultar a janela. Confira se ela continua aberta e tente novamente.';
         if (window.api && window.api.trackEvent) {
           window.api.trackEvent('onboarding_hide_key_learned', { key: hideShortcut });
         }
@@ -289,7 +305,9 @@
       event.preventDefault();
       onboardingMisses = 0;
       onboardingStep = 4;
+      const wasHidden = onboardingDemoHidden;
       await endOnboardingPractice();
+      if (!wasHidden) onboardingWindowStatus = 'Atalho de restauração reconhecido.';
       if (window.api && window.api.trackEvent) {
         window.api.trackEvent('onboarding_show_key_learned', { key: showShortcut });
       }
@@ -731,30 +749,33 @@
 
   // Função para ocultar todas as janelas visÃ­veis que correspondem a um filtro
   async function hideMatchingWindows(filter) {
-    if (!filter || !window.api || !window.api.hideSpecificWindow) return;
+    if (!filter || !window.api || !window.api.hideSpecificWindow) return false;
 
     const windowCounts = buildWindowCounts(processes);
     const matching = processes.filter(proc => matchesFilter(proc, filter, windowCounts));
     if (matching.length === 0) {
       console.log('[App.svelte] No matching windows found to hide for filter:', filter);
-      return;
+      return false;
     }
 
     console.log('[App.svelte] Hiding', matching.length, 'windows matching filter:', filter);
+    let succeeded = 0;
     for (const proc of matching) {
       if (!proc.hwnd) continue;
       try {
-        await window.api.hideSpecificWindow(proc.hwnd);
+        const result = await window.api.hideSpecificWindow(proc.hwnd);
+        if (result === true || result?.success === true) succeeded += 1;
         console.log('[App.svelte] Hidden window HWND:', proc.hwnd);
       } catch (error) {
         console.error('[App.svelte] Error hiding window HWND', proc.hwnd, ':', error);
       }
     }
+    return succeeded > 0;
   }
 
   // Função para mostrar todas as janelas que correspondem a um filtro
   async function showMatchingWindows(filter) {
-    if (!filter || !window.api || !window.api.showSpecificWindow) return;
+    if (!filter || !window.api || !window.api.showSpecificWindow) return false;
 
     // We request all processes, including hidden ones, so we can unhide them
     let allProcesses = [];
@@ -769,19 +790,22 @@
     const matching = allProcesses.filter(proc => matchesFilter(proc, filter, windowCounts));
     if (matching.length === 0) {
       console.log('[App.svelte] No matching windows found to show for filter:', filter);
-      return;
+      return false;
     }
 
     console.log('[App.svelte] Showing', matching.length, 'windows matching filter:', filter);
+    let succeeded = 0;
     for (const proc of matching) {
       if (!proc.hwnd) continue;
       try {
-        await window.api.showSpecificWindow(proc.hwnd);
+        const result = await window.api.showSpecificWindow(proc.hwnd);
+        if (result === true || result?.success === true) succeeded += 1;
         console.log('[App.svelte] Showed window HWND:', proc.hwnd);
       } catch (error) {
         console.error('[App.svelte] Error showing window HWND', proc.hwnd, ':', error);
       }
     }
+    return succeeded > 0;
   }
 
   // Função para ocultar uma janela especÃ­fica imediatamente
@@ -1310,16 +1334,10 @@
 
         ensureThemeSync();
 
-        const localFirstRun = (() => {
-          try { return localStorage.getItem('snapawayFirstRun'); } catch (_) { return null; }
-        })();
-
+        // config.json é a única fonte de verdade: o main reseta firstRun quando
+        // detecta reinstalação pela Store e o localStorage sobrevive ao uninstall.
         const configFirstRun = c && typeof c.firstRun !== 'undefined' ? c.firstRun : undefined;
-        if (localFirstRun === 'true') {
-          isFirstRun = true;
-        } else if (localFirstRun === 'false') {
-          isFirstRun = false;
-        } else if (typeof configFirstRun !== 'undefined') {
+        if (typeof configFirstRun !== 'undefined') {
           isFirstRun = configFirstRun !== false;
         } else {
           isFirstRun = true;
@@ -1385,22 +1403,19 @@
         window.config = config;
         ensureThemeSync();
 
-        const localFirstRun = (() => {
-          try { return localStorage.getItem('snapawayFirstRun'); } catch (_) { return null; }
-        })();
-
+        // config.json é a única fonte de verdade: o main reseta firstRun quando
+        // detecta reinstalação pela Store e o localStorage sobrevive ao uninstall.
         const configFirstRun = config && typeof config.firstRun !== 'undefined' ? config.firstRun : undefined;
-        if (localFirstRun === 'true') {
-          isFirstRun = true;
-        } else if (localFirstRun === 'false') {
-          isFirstRun = false;
-        } else if (typeof configFirstRun !== 'undefined') {
+        if (typeof configFirstRun !== 'undefined') {
           isFirstRun = configFirstRun !== false;
         } else {
           isFirstRun = true;
         }
 
-        if (isFirstRun && config && Array.isArray(config.filters) && config.filters.length > 0) {
+        // Usuário antigo (config anterior ao wizard, ou que só tinha o flag no
+        // localStorage) continua sem ver o wizard. Reinstalação pela Store chega
+        // com firstRunResetAt preenchido pelo main e tem prioridade.
+        if (isFirstRun && !config.firstRunResetAt && config && Array.isArray(config.filters) && config.filters.length > 0) {
           isFirstRun = false;
         }
 
@@ -1500,6 +1515,9 @@
             <h2>{t('WELCOME_TO_SNAPAWAY')}</h2>
             <p>{t('ONBOARDING_STEP_1')}</p>
             <p class="onboarding-step-copy">{t('ONBOARDING_STEP_2')}</p>
+            {#if onboardingWindowStatus}
+              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
+            {/if}
             {#if onboardingCandidates.length === 0}
               <div class="onboarding-empty-targets" role="status">
                 <i class="fas fa-circle-info" aria-hidden="true"></i>
@@ -1551,12 +1569,16 @@
                     <span
                       class="onboarding-key"
                       class:is-target={key.target}
+                      class:is-space={key.label === 'Space'}
                       class:is-wide={key.label.length > 3}
-                    >{key.label}</span>
+                    >{key.label === 'Space' ? 'SPACE' : (key.target ? key.label : '')}</span>
                   {/each}
                 </div>
               {/each}
             </div>
+            {#if onboardingWindowStatus}
+              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
+            {/if}
             {#if onboardingMisses >= 3}
               <button class="onboarding-skip" on:click={skipOnboardingPractice}>{t('NOT_NOW') || 'Not now'}</button>
             {/if}
@@ -1565,6 +1587,9 @@
               <i class="fas fa-check-circle" aria-hidden="true"></i>
               <h2>{t('ONBOARDING_READY') || 'All set!'}</h2>
             </div>
+            {#if onboardingWindowStatus}
+              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
+            {/if}
             <p class="onboarding-startup-copy">{t('ONBOARDING_STARTUP_HINT') || 'If you want, SnapAway can start with Windows.'}</p>
             {#if onboardingStartupMessage}
               <p class="onboarding-startup-status">{onboardingStartupMessage}</p>
@@ -2116,14 +2141,48 @@
     font-size: .58rem;
   }
 
-  .onboarding-keyboard-row:last-child .onboarding-key {
-    flex-grow: 1.8;
+  .onboarding-key.is-space {
+    flex: 0 0 38%;
+    width: 38%;
+    min-width: 10rem;
+    color: ButtonText;
+    background: color-mix(in srgb, ButtonText 12%, Field);
+    border-color: color-mix(in srgb, ButtonText 35%, ButtonBorder);
+    font-size: .62rem;
+    font-weight: 700;
+    letter-spacing: .08em;
+  }
+
+  .onboarding-key.is-space.is-target {
+    color: HighlightText;
+  }
+
+  .onboarding-keyboard-row:last-child .onboarding-key:not(.is-space) {
+    flex: 0 0 9%;
+  }
+
+  .onboarding-keyboard-row:last-child .onboarding-key.is-space {
+    flex: 0 0 38%;
+    width: 38%;
+  }
+
+  @media (max-width: 520px) {
+    .onboarding-keyboard-row:last-child .onboarding-key:not(.is-space) {
+      flex-basis: 8%;
+    }
+    .onboarding-keyboard-row:last-child .onboarding-key.is-space {
+      flex-basis: 42%;
+      width: 42%;
+      min-width: 7rem;
+    }
   }
 
   .onboarding-key.is-target {
     background: Highlight;
     color: HighlightText;
     border-color: Highlight;
+    padding: .1rem .1rem;
+    font-size: 1.1rem;
     font-weight: 700;
     animation: onboarding-key-blink 1s ease-in-out infinite;
   }
@@ -2146,6 +2205,17 @@
 
   .onboarding-press-copy {
     font-weight: 600;
+  }
+
+  .onboarding-window-status {
+    min-height: 2.4em;
+    margin: .5rem 0;
+    padding: .55rem .7rem;
+    border: 1px solid color-mix(in srgb, Highlight 45%, ButtonBorder);
+    border-radius: 7px;
+    background: color-mix(in srgb, Highlight 12%, Canvas);
+    line-height: 1.4;
+    font-size: .86rem;
   }
 
   .onboarding-ready {

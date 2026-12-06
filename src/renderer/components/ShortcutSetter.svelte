@@ -230,9 +230,9 @@ import { createEventDispatcher, onMount } from 'svelte';
         config = updatedConfig;
       }
       try {
-        localStorage.setItem('snapawayFirstRun', 'true');
+        localStorage.removeItem('snapawayFirstRun');
       } catch (error) {
-        console.warn('[ShortcutSetter] Could not set first-run flag in localStorage:', error);
+        console.warn('[ShortcutSetter] Could not clear legacy first-run flag in localStorage:', error);
       }
       dispatch('change');
     } catch (error) {
