@@ -157,12 +157,12 @@ function recordGpuCrash(app, source = 'unknown') {
   let shouldRelaunch = false;
 
   if (state.disabled) {
-    // Já estamos no fallback: só escalona um degrau (uma vez por crash de boot)
-    // e nunca reinicia de novo no mesmo degrau — evita loop
-    // crash → relaunch → crash.
-    if (isBootCrash && state.tier < MAX_FALLBACK_TIER) {
+    // Escala apenas depois de o processo ter iniciado com o degrau persistido.
+    // Um crash tardio também pode indicar que o degrau atual é insuficiente.
+    if (gpuPolicyFlags.fallbackTier === state.tier && state.tier < MAX_FALLBACK_TIER) {
       state.tier += 1;
-      state.bootCrashes += 1;
+      if (isBootCrash) state.bootCrashes += 1;
+      state.disabledAt = now;
       shouldRelaunch = true;
       console.warn(`[GPU FALLBACK] GPU crash with fallback active — escalating to tier ${state.tier}.`);
     } else {

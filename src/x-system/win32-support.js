@@ -31,6 +31,7 @@ const EnumWindowsProc = koffi.proto('bool __stdcall EnumWindowsProc(HWND hwnd, L
 const functions = {
     FindWindowA: user32.func('HWND __stdcall FindWindowA(const char *lpClassName, const char *lpWindowName)'),
     ShowWindow: user32.func('bool __stdcall ShowWindow(HWND hWnd, int nCmdShow)'),
+    SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(HWND hWnd)'),
     GetWindowTextW: user32.func('int __stdcall GetWindowTextW(HWND hWnd, _Out_ char16_t *lpString, int nMaxCount)'),
     IsWindow: user32.func('bool __stdcall IsWindow(HWND hWnd)'),
     EnumWindows: user32.func('bool __stdcall EnumWindows(EnumWindowsProc *lpEnumFunc, LPARAM lParam)'),
@@ -56,6 +57,7 @@ const WindowConstants = {
     WS_CHILD: 0x40000000,
     SW_HIDE: 0,
     SW_SHOW: 5,
+    SW_RESTORE: 9,
     GW_HWNDFIRST: 0,
     GW_HWNDNEXT: 2
 };
@@ -77,6 +79,18 @@ function isValidWindow(hwnd) {
 
 function isWindowHidden(hwnd) {
     return !functions.IsWindowVisible(hwnd) || (functions.GetWindowLongPtrW(hwnd, WindowConstants.GWL_STYLE) & WindowConstants.WS_CHILD) !== 0;
+}
+
+function focusWindow(hwnd) {
+    try {
+        const pointer = toHwndPointer(hwnd);
+        if (!functions.IsWindow(pointer)) return false;
+        functions.ShowWindow(pointer, WindowConstants.SW_RESTORE);
+        return !!functions.SetForegroundWindow(pointer);
+    } catch (error) {
+        console.warn('[WINDOWS] Could not prepare onboarding target:', error);
+        return false;
+    }
 }
 
 function toHwndPointer(hwnd) {
@@ -381,6 +395,7 @@ function runAsAdminViaUnpackagedRelay(executablePath, args = [], workingDirector
 
 module.exports = {
     list,
+    focusWindow,
     hideWindows,
     showWindows,
     isZeroAreaWindow,

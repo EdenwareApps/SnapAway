@@ -179,7 +179,6 @@ const SENTRY_ISSUE_EVENTS = new Set([
   'app.render-process-gone',
   'window.render-process-gone',
   'app.child-process-gone',
-  'app.gpu-process-crashed',
   'process.uncaughtException',
   'process.unhandledRejection'
 ]);
@@ -204,6 +203,9 @@ function initMainTelemetry(app, options = {}) {
       enableNative: true,
       attachStacktrace: true,
       autoSessionTracking: false,
+      integrations: defaults => options.gpuPolicyFlags?.fallbackTier > 0
+        ? defaults.filter(integration => integration.name !== 'GpuContext')
+        : defaults,
       beforeSend(event) {
         // Ruído (ELECTRON-8): a integração child-process do @sentry/electron
         // captura automaticamente "'renderer' process exited with 'launch-failed'"
@@ -414,6 +416,18 @@ function logLocalEvent(eventName, details = {}) {
   writePersistentTelemetryLog(eventName, sanitizeTelemetryDetails(details));
 }
 
+function addDiagnosticBreadcrumb(category, details, { persist = false } = {}) {
+  const data = sanitizeTelemetryDetails(details);
+  if (persist) writePersistentTelemetryLog(category, data);
+  if (isSentryEnabled() && hasSentryClient()) {
+    try {
+      Sentry.addBreadcrumb({ category, level: 'info', data });
+    } catch (_) {
+      // Diagnostics must not interrupt the operation being recorded.
+    }
+  }
+}
+
 function captureTelemetryException(error, details = {}) {
   const sanitizedDetails = sanitizeTelemetryDetails(details);
   writePersistentTelemetryLog('telemetry.exception', Object.assign({ message: error && error.message ? error.message : String(error), stack: error && error.stack ? error.stack : null }, sanitizedDetails));
@@ -487,6 +501,7 @@ function getWindowsBuildNumber() {
 }
 
 async function captureGpuEnvironment(app, options = {}) {
+  if (options.gpuPolicyFlags?.fallbackTier > 0) return;
   if (!app || typeof app.getGPUInfo !== 'function') {
     captureTelemetryEvent('gpu.environment.missing', { message: 'GPU API not available' });
     return;
@@ -580,6 +595,7 @@ module.exports = {
   captureTelemetryEvent,
   captureProductEvent,
   logLocalEvent,
+  addDiagnosticBreadcrumb,
   setPartnerCenterCustomEventLogger,
   captureTelemetryException,
   setTelemetryContext,

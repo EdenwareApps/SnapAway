@@ -167,7 +167,7 @@
     "TOAST_NO_TARGET": "No window selected yet — choose one in the list.",
     "ONBOARDING_NEXT": "Next",
     "ONBOARDING_FINISH": "Start using SnapAway",
-    "ONBOARDING_PRESS_KEY": "Press {0} now. This window must be focused.",
+    "ONBOARDING_PRESS_KEY": "Press {0} to hide or restore the selected window. The shortcut remains global during this demo.",
     "ONBOARDING_READY": "All set! SnapAway is ready to use."
   },
   "ar": {
@@ -2561,7 +2561,7 @@
     "TOAST_NO_TARGET": "Nenhuma janela selecionada ainda — escolha uma na lista.",
     "ONBOARDING_NEXT": "Avançar",
     "ONBOARDING_FINISH": "Começar a usar o SnapAway",
-    "ONBOARDING_PRESS_KEY": "Pressione {0} agora. Esta janela precisa estar em foco.",
+    "ONBOARDING_PRESS_KEY": "Pressione {0} para ocultar ou restaurar a janela escolhida. O atalho continua global durante a demonstração.",
     "ONBOARDING_READY": "Tudo pronto! O SnapAway já pode ser usado."
   },
   "ru": {

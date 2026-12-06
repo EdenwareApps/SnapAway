@@ -1,4 +1,22 @@
 ﻿const { app, BrowserWindow, dialog, globalShortcut, ipcMain, session, shell, Menu, Tray, screen, protocol, nativeImage, nativeTheme } = require('electron');
+// ELECTRON-17: V8 12.0 can abort in GetTypeName when formatting a CallSite.
+// Read the individual frame fields to retain usable diagnostic stacks.
+if (process.platform === 'win32' && process.versions.electron?.startsWith('28.') &&
+    typeof Error.prepareStackTrace !== 'function') {
+    Error.prepareStackTrace = (error, frames) => {
+        const headline = Error.prototype.toString.call(error);
+        const lines = frames.map(frame => {
+            const file = frame.getFileName() || frame.getScriptNameOrSourceURL() || '<anonymous>';
+            const line = frame.getLineNumber();
+            const column = frame.getColumnNumber();
+            const location = frame.isNative() ? 'native' : (line ? `${file}:${line}:${column || 1}` : file);
+            const name = frame.getFunctionName();
+            return name ? `    at ${name} (${location})` : `    at ${location}`;
+        });
+        return [headline, ...lines].join('\n');
+    };
+}
+
 // koffi is a production dependency (window enumeration uses it too).
 // Wrapped in try/catch only for resilience in edge cases.
 let koffi = null;
@@ -139,9 +157,27 @@ console.log('[MAIN] after require xsystem');
 console.log('[MAIN] before require config');
 const config = require('../config/config.js');
 console.log('[MAIN] after require config');
+// mtime do config.json no boot: o proxy de config grava o arquivo na primeira
+// atribuição (idioma etc.), então a detecção de reinstalação precisa deste
+// snapshot para comparar com a criação do LocalState do pacote.
+const configMtimeAtBootMs = (() => {
+  try {
+    const instance = config.instance;
+    const candidates = [instance.mainPath, instance.backupPath];
+    for (const candidate of candidates) {
+      if (candidate && fs.existsSync(candidate)) {
+        return fs.statSync(candidate).mtimeMs;
+      }
+    }
+  } catch (error) {
+    console.warn('[MAIN] Could not stat config file at boot:', error && error.message);
+  }
+  return null;
+})();
 const defaults = require('../config/defaults.json');
 const storeProducts = require('../config/store-products.json');
 const defaultStoreIapProductId = storeProducts?.store?.products?.Pro?.id || '9NNLVZPCLLTZ';
+const { parsePackageFullNameFromExecPath, syncInstallMarker } = require('./store-install-state.js');
 const storeInstallContext = getStoreInstallContext();
 telemetry.initMainTelemetry(app, {
   gpuPolicyFlags,
@@ -150,6 +186,9 @@ telemetry.initMainTelemetry(app, {
   startupMode: process.env.SNAPAWAY_SAFE_MODE === '1' ? 'safe' : 'normal',
   screen
 });
+if (gpuPolicyFlags.fallbackTier > 0) {
+    telemetry.addDiagnosticBreadcrumb('app.gpu-fallback.applied', gpuPolicy.getGpuPolicySnapshot(app), { persist: true });
+}
 
 process.on('uncaughtException', (error) => {
   console.error('[MAIN] uncaughtException:', error);
@@ -240,6 +279,50 @@ function getStoreInstallContext() {
         hasPackageIdentity,
         packageFamilyName: effectiveFamilyName || null
     };
+}
+
+// Reinstalação pela Store (desinstalar + instalar) precisa mostrar o wizard de
+// novo, mas atualização automática não pode. O marcador de instalação vive no
+// LocalState do pacote: o Windows apaga no uninstall e preserva nos updates.
+function applyStoreReinstallFirstRunReset() {
+    const storeContext = getStoreInstallContext();
+    if (!storeContext.isStoreInstall) {
+        // Instalador NSIS já apaga tudo no uninstall (deleteAppDataOnUninstall).
+        return;
+    }
+
+    const packageFamilyName = storeContext.packageFamilyName
+        || (parsePackageFullNameFromExecPath(process.execPath) || {}).packageFamilyName;
+
+    const result = syncInstallMarker({
+        packageFamilyName,
+        localAppData: process.env.LOCALAPPDATA,
+        version: app.getVersion ? app.getVersion() : manifest.version,
+        configPath: config.instance ? config.instance.mainPath : path.join(config.paths.data, 'config.json'),
+        configModifiedAtMs: configMtimeAtBootMs
+    });
+
+    if (!result.supported) {
+        console.warn('[MAIN] Store install marker skipped:', result.reason || 'unknown');
+        return;
+    }
+
+    if (!result.freshInstall) {
+        return;
+    }
+
+    console.log('[MAIN] Store reinstall detected (package LocalState was recreated) - onboarding enabled again');
+    // Marca que o firstRun foi reativado por reinstalação: o renderer usa isso
+    // para ignorar a heurística de "usuário antigo com filtros".
+    config.firstRun = true;
+    config.firstRunResetAt = new Date().toISOString();
+    try {
+        captureOnboardingTelemetry('onboarding.reset.store-reinstall', {
+            version: app.getVersion ? app.getVersion() : null
+        });
+    } catch (error) {
+        console.warn('[MAIN] Could not track store reinstall reset:', error && error.message);
+    }
 }
 
 const STARTUP_TASK_ID = 'SnapAway';
@@ -1013,6 +1096,9 @@ function shouldRestoreFloatModeAfterHide() {
 const licenseManager = require('../license/license.js');
 const iconProcessor = require('../cloak/icon-processor.js');
 const iapModule = require('../iap/index.js');
+iapModule.setOperationLogger(details => {
+    telemetry.addDiagnosticBreadcrumb('iap.operation', details, { persist: true });
+});
 const retention = require('./retention');
 const reviewPrompt = require('./review-prompt');
 const proUpsell = require('./pro-upsell');
@@ -1352,6 +1438,7 @@ let autoFloatPaused = false;
 // O wizard de onboarding ocupa a janela inteira: se ela virar o botão flutuante
 // no meio de um passo, o usuário perde o wizard (ver 'set-onboarding-active').
 let onboardingActive = false;
+let onboardingShortcutPracticeActive = false;
 let mainWindowSize = { width: 640, height: 550 }; // Tamanho padrão da janela principal
 let mainWindowPosition = { x: 100, y: 100 }; // Posição padrão da janela principal // Rastreia o estado anterior da janela
 let lastNormalWindowBounds = null; // Guarda o tamanho/posição antes da maximização para restaurar corretamente
@@ -3047,11 +3134,11 @@ async function updateConfig(newConfig) {
         try {
             globalShortcut.register(config.hideKey, () => {
                 console.log('[MAIN] Hide key pressed - calling shortcutAction');
-                shortcutAction('hide', 'shortcut');
+                dispatchHideShowShortcut('hide');
             });
             globalShortcut.register(config.showKey, () => {
                 console.log('[MAIN] Show key pressed - calling shortcutAction');
-                shortcutAction('show', 'shortcut');
+                dispatchHideShowShortcut('show');
             });
         } catch (error) {
             console.error(error);
@@ -3241,20 +3328,27 @@ ipcMain.on('force-auth-resize', () => {
 // Rede de segurança: se o renderer recarregar ou travar durante a prática do
 // onboarding, os atalhos não podem ficar mortos até o app ser reiniciado.
 let shortcutsPausedWatchdog = null;
-// Enquanto o renderer grava uma tecla (ou o onboarding ensina a tecla na
-// prática) os atalhos precisam ficar desregistrados. O flag impede que o
-// handler de config (que roda a cada updateConfig) os registre de volta.
+// Enquanto o renderer grava uma tecla nos ajustes, os atalhos ficam
+// desregistrados. A prática do onboarding mantém os atalhos registrados.
 let shortcutsPaused = false;
+
+function dispatchHideShowShortcut(state) {
+    if (onboardingShortcutPracticeActive && onboardingActive && global.window && !global.window.isDestroyed()) {
+        global.window.webContents.send('onboarding-shortcut', state);
+        return;
+    }
+    shortcutAction(state, 'shortcut');
+}
 
 function registerHideShowShortcuts() {
     try { globalShortcut.unregisterAll(); } catch (e) { }
     try {
-        if (config && config.hideKey) globalShortcut.register(config.hideKey, () => shortcutAction('hide', 'shortcut'));
+        if (config && config.hideKey) globalShortcut.register(config.hideKey, () => dispatchHideShowShortcut('hide'));
     } catch (err) {
         console.warn('[MAIN] Could not register hideKey on resume:', err && err.message ? err.message : err);
     }
     try {
-        if (config && config.showKey) globalShortcut.register(config.showKey, () => shortcutAction('show', 'shortcut'));
+        if (config && config.showKey) globalShortcut.register(config.showKey, () => dispatchHideShowShortcut('show'));
     } catch (err) {
         console.warn('[MAIN] Could not register showKey on resume:', err && err.message ? err.message : err);
     }
@@ -3296,6 +3390,11 @@ ipcMain.handle('resume-global-shortcuts', async () => {
     }
 });
 
+ipcMain.on('set-onboarding-shortcut-practice', (event, active) => {
+    onboardingShortcutPracticeActive = active === true && onboardingActive;
+    console.log('[MAIN] Onboarding global shortcut practice:', onboardingShortcutPracticeActive);
+});
+
 ipcMain.on('request-auto-float-mode-on-blur', () => {
     console.log('[MAIN] request-auto-float-mode-on-blur received');
     scheduleAutoFloatBlur();
@@ -3322,6 +3421,7 @@ ipcMain.on('set-onboarding-active', (event, active) => {
     const nextActive = active === true;
     if (nextActive === onboardingActive) return;
     onboardingActive = nextActive;
+    if (!onboardingActive) onboardingShortcutPracticeActive = false;
     if (onboardingActive) {
         if (autoFloatBlurTimer) {
             clearTimeout(autoFloatBlurTimer);
@@ -4394,6 +4494,15 @@ ipcMain.handle('get-current-state', () => ({
     state: global.currentState,
     maximized: isWindowMaximized()
 }));
+ipcMain.handle('focus-window', (event, hwnd) => {
+    const focused = system.focusWindow ? system.focusWindow(hwnd) : true;
+    // Keep SnapAway in front for keyboard practice after restoring the target.
+    if (focused && global.window && !global.window.isDestroyed()) {
+        global.window.show();
+        global.window.focus();
+    }
+    return focused;
+});
 ipcMain.handle('launch-url', (event, url) => shell.openExternal(url));
 ipcMain.on('update-config', (event, newConfig) => updateConfig(newConfig));
 ipcMain.handle('hide-specific-window', async (event, hwnd) => {
@@ -5432,6 +5541,11 @@ app.on('ready', () => {
 
 app.whenReady().then(async () => {
     console.log('[MAIN] app.whenReady callback entered');
+    try {
+        applyStoreReinstallFirstRunReset();
+    } catch (error) {
+        console.warn('[MAIN] Store reinstall check failed:', error && error.stack ? error.stack : error);
+    }
     detectAndSetLanguage();
     if (process.platform === 'win32') {
         try {
@@ -5556,8 +5670,8 @@ app.whenReady().then(async () => {
     });
 
     try {
-        globalShortcut.register(config.hideKey, () => shortcutAction('hide', 'shortcut'));
-        globalShortcut.register(config.showKey, () => shortcutAction('show', 'shortcut'));
+        globalShortcut.register(config.hideKey, () => dispatchHideShowShortcut('hide'));
+        globalShortcut.register(config.showKey, () => dispatchHideShowShortcut('show'));
     } catch (error) {
         console.error(error);
     }
@@ -6184,23 +6298,28 @@ function recordGpuCrashForFallback(source) {
     }
 
     try {
+        gpuHealthyRunTimer.refresh();
         const shouldRelaunch = gpuPolicy.recordGpuCrash(app, source);
         if (shouldRelaunch) {
             console.warn('[GPU FALLBACK] Relaunching app to apply GPU fallback.');
-            appendIapTrace('app.gpu-fallback.activated', gpuPolicy.getGpuPolicySnapshot(app));
+            const fallbackDetails = {
+                source,
+                ...gpuPolicy.getGpuPolicySnapshot(app)
+            };
+            appendIapTrace('app.gpu-fallback.activated', fallbackDetails);
+            telemetry.addDiagnosticBreadcrumb('app.gpu-fallback.activated', fallbackDetails, { persist: true });
             app.isQuiting = true;
             app.relaunch();
             setImmediate(() => app.quit());
         }
+        return shouldRelaunch;
     } catch (err) {
         console.warn('[GPU FALLBACK] Failed to record GPU crash:', err && err.message ? err.message : err);
     }
 }
 
-// Sessão saudável (sem crash de GPU) → zera a série de crashes, para um crash
-// isolado no futuro não cair direto no fallback. `unref()` para não segurar o
-// processo vivo só por causa deste timer.
-const GPU_HEALTHY_RUN_MS = 60 * 1000;
+// Keep the streak across the Chromium GPU crash window.
+const GPU_HEALTHY_RUN_MS = 3 * 60 * 1000;
 const gpuHealthyRunTimer = setTimeout(() => {
     try {
         if (gpuPolicy.noteHealthyRun(app)) {
@@ -6228,18 +6347,19 @@ app.on('child-process-gone', (event, details) => {
     // Contexto do fallback junto do crash de GPU: mostra em qual degrau a
     // máquina estava e quantos crashes de boot já aconteceram (ver gpu-policy.js).
     const childGonePayload = (details && details.type === 'GPU')
-        ? Object.assign({}, details, { gpuPolicy: gpuPolicy.getGpuPolicySnapshot(app) })
+        ? Object.assign({}, details, {
+            gpuPolicy: gpuPolicy.getGpuPolicySnapshot(app),
+            fallbackAppliedAtStartup: gpuPolicyFlags.fallbackTier > 0
+        })
         : (details || null);
+    // Fonte primária da contagem: este evento sempre traz reason/exitCode.
+    if (details && details.type === 'GPU' && ['crashed', 'abnormal-exit', 'oom'].includes(details.reason)) {
+        childGonePayload.fallbackRelaunchScheduled = recordGpuCrashForFallback('child-process-gone') === true;
+    }
     console.error('[MAIN] child-process-gone:', childGonePayload);
     appendIapTrace('app.child-process-gone', childGonePayload);
     if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
         telemetry.captureTelemetryEvent('app.child-process-gone', childGonePayload);
-    }
-
-    // Fonte primária da contagem: `gpu-process-crashed` é deprecado no Electron
-    // e pode parar de disparar; este evento sempre traz reason/exitCode.
-    if (details && details.type === 'GPU' && details.reason === 'crashed') {
-        recordGpuCrashForFallback('child-process-gone');
     }
 });
 

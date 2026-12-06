@@ -238,6 +238,7 @@ contextBridge.exposeInMainWorld('api', {
   onWindowMaximizedChanged: callback => ipcRenderer.on('window-maximized-changed', callback),
   hideSpecificWindow: hwnd => ipcRenderer.invoke('hide-specific-window', hwnd),
   showSpecificWindow: hwnd => ipcRenderer.invoke('show-specific-window', hwnd),
+  focusWindow: hwnd => ipcRenderer.invoke('focus-window', hwnd),
   setMaskChar: charOrHTMLEntity => ipcRenderer.invoke('set-mask-char', charOrHTMLEntity),
   onUpdateNotificationBadge: callback => ipcRenderer.on('update-notification-badge', callback),
   // License system APIs
@@ -274,6 +275,12 @@ contextBridge.exposeInMainWorld('api', {
   // Allow renderer to temporarily pause/resume global shortcuts (used while recording shortcuts)
   pauseGlobalShortcuts: () => ipcRenderer.invoke('pause-global-shortcuts'),
   resumeGlobalShortcuts: () => ipcRenderer.invoke('resume-global-shortcuts'),
+  setOnboardingShortcutPractice: active => ipcRenderer.send('set-onboarding-shortcut-practice', !!active),
+  onOnboardingShortcut: callback => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('onboarding-shortcut', listener);
+    return () => ipcRenderer.removeListener('onboarding-shortcut', listener);
+  },
   pauseAutoFloat: () => ipcRenderer.send('pause-auto-float'),
   resumeAutoFloat: () => ipcRenderer.send('resume-auto-float'),
   setOnboardingActive: active => ipcRenderer.send('set-onboarding-active', !!active),

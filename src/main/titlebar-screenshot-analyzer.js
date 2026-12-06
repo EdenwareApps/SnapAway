@@ -1,7 +1,13 @@
 const { desktopCapturer, screen } = require('electron')
+const { freemem } = require('node:os')
+const { addDiagnosticBreadcrumb } = require('./telemetry')
 
 const MAX_CACHE_ENTRIES = 400
 const NO_RESULT_TTL_MS = 15000
+const MAX_CAPTURE_PIXELS = 1920 * 1080
+// DesktopCapturer can abort the main process while making Windows thumbnails
+// (ELECTRON-Z/C). Keep the geometric placement available on affected builds.
+const canCaptureTitlebar = process.platform !== 'win32'
 const state = {
   cache: new Map(),
   lastByHwnd: new Map(),
@@ -263,6 +269,7 @@ function getTitlebarAnalysisCacheState(windowKey) {
 }
 
 async function analyzeTitlebarScreenshot(input) {
+  if (!canCaptureTitlebar) return null
   const { windowRect, captionButtonsRect, iconSize } = input
   if (!windowRect) return null
 
@@ -272,8 +279,18 @@ async function analyzeTitlebarScreenshot(input) {
   const physicalDisplayBounds = toPhysicalDisplayBounds(display)
   if (!physicalDisplayBounds) return null
 
-  const targetWidth = Math.max(1, Math.round(physicalDisplayBounds.width))
-  const targetHeight = Math.max(1, Math.round(physicalDisplayBounds.height))
+  // Bound the thumbnails returned for every screen (ELECTRON-B).
+  const { width, height } = physicalDisplayBounds
+  const captureScale = Math.min(1, Math.sqrt(MAX_CAPTURE_PIXELS / (width * height)))
+  const targetWidth = Math.max(1, Math.floor(width * captureScale))
+  const targetHeight = Math.max(1, Math.floor(height * captureScale))
+
+  addDiagnosticBreadcrumb('titlebar.capture', {
+    displayCount: screen.getAllDisplays().length,
+    thumbnailWidth: targetWidth,
+    thumbnailHeight: targetHeight,
+    systemFreeMB: Math.round(freemem() / (1024 * 1024))
+  })
 
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
@@ -705,8 +722,9 @@ async function analyzeTitlebarScreenshot(input) {
 }
 
 function warmupTitlebarAnalysis(input) {
+  if (!canCaptureTitlebar) return
   const windowKey = input && input.windowKey
-  if (!windowKey || state.cache.has(windowKey) || state.pending.has(windowKey) || isNoResultActive(windowKey)) return
+  if (!windowKey || state.cache.has(windowKey) || state.pending.size || isNoResultActive(windowKey)) return
 
   state.pending.add(windowKey)
 

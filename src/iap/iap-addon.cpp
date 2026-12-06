@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
-#include <atomic>
+#include <memory>
 #include <exception>
 
 // Declare IInitializeWithWindow inline to avoid shobjidl_core.h / WinRT IUnknown ambiguity.
@@ -79,6 +79,40 @@ static std::string DescribeCurrentException() {
   } catch (...) {
     return std::string("unknown exception");
   }
+}
+
+// The Store can call Completed after cancellation or after the STA exits.
+// Keep only the signal alive in the callback. The worker and its results
+// belong to the STA and must never be accessed by a late completion.
+template <typename Operation>
+static bool WaitForStoreDialog(const Operation& operation) {
+  HANDLE done = ::CreateEvent(nullptr, TRUE, FALSE, nullptr);
+  if (!done) {
+    winrt::throw_last_error();
+  }
+  auto signal = std::shared_ptr<void>(done, [](void* handle) { ::CloseHandle(handle); });
+  operation.Completed([signal](const Operation&, AsyncStatus) noexcept {
+    ::SetEvent(signal.get());
+  });
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+  for (;;) {
+    const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remaining <= 0) break;
+    const DWORD result = ::MsgWaitForMultipleObjectsEx(
+        1, &done, static_cast<DWORD>(remaining), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    if (result == WAIT_OBJECT_0) return true;
+    if (result != WAIT_OBJECT_0 + 1) break;
+    MSG msg;
+    while (std::chrono::steady_clock::now() < deadline &&
+           ::PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      ::TranslateMessage(&msg);
+      ::DispatchMessage(&msg);
+    }
+  }
+  try { operation.Cancel(); } catch (...) {}
+  return false;
 }
 
 static const std::string DefaultStoreProductId = "9NNLVZPCLLTZ";
@@ -248,11 +282,76 @@ public:
   Napi::Promise GetPromise() const { return deferred_.Promise(); }
 
 protected:
+  void OnExecute(Napi::Env) noexcept override {
+    try {
+      Execute();
+    } catch (...) {
+      executionFailed_ = true;
+      try {
+        SetError(DescribeCurrentException());
+      } catch (...) {}
+    }
+  }
+
+  void OnWorkComplete(Napi::Env env, napi_status status) noexcept override {
+    // node-addon-api's wrapper may throw again while converting a C++
+    // exception to a JS exception. Never let it escape the libuv callback.
+    napi_handle_scope scope = nullptr;
+    if (napi_open_handle_scope(env, &scope) == napi_ok) {
+      try {
+        if (status == napi_ok) {
+          OnOKOrError(env);
+        } else {
+          RejectCompletion(env);
+        }
+      } catch (...) {
+        RejectCompletion(env);
+      }
+      napi_close_handle_scope(env, scope);
+    }
+    Destroy();
+  }
+
   void OnError(const Napi::Error& e) override {
     deferred_.Reject(e.Value());
   }
 
+  void SetError(const std::string& message) { workError_ = message; }
   Napi::Promise::Deferred deferred_;
+
+private:
+  void OnOKOrError(Napi::Env env) {
+    if (executionFailed_ && workError_.empty()) {
+      RejectCompletion(env);
+    } else if (workError_.empty()) {
+      OnOK();
+    } else {
+      OnError(Napi::Error::New(env, workError_));
+    }
+  }
+
+  void RejectCompletion(napi_env env) noexcept {
+    bool pending = false;
+    napi_value error = nullptr;
+    if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+      napi_get_and_clear_last_exception(env, &error);
+    }
+    if (!error) {
+      napi_value message;
+      if (napi_create_string_utf8(env, "Store operation could not complete",
+                                  NAPI_AUTO_LENGTH, &message) != napi_ok ||
+          napi_create_error(env, nullptr, message, &error) != napi_ok) return;
+    }
+    try {
+      deferred_.Reject(error);
+    } catch (...) {
+      // The JS environment may already be shutting down.
+      napi_get_and_clear_last_exception(env, &error);
+    }
+  }
+
+  std::string workError_;
+  bool executionFailed_ = false;
 };
 
 class CheckOwnershipWorker : public IapWorker {
@@ -765,99 +864,45 @@ private:
       printf("[IAP-NATIVE] No HWND provided - purchase dialog may not display\n");
     }
 
-    HANDLE hDone = ::CreateEvent(nullptr, TRUE, FALSE, nullptr);
-    if (!hDone) {
-      status_ = "Error";
-      error_ = "CreateEvent failed";
-      return;
-    }
-
-    std::atomic<bool> purchaseDone{false};
-    auto purchaseStart = std::chrono::steady_clock::now();
-
+    const auto start = std::chrono::steady_clock::now();
     try {
       std::wstring productW(purchaseStoreId_.begin(), purchaseStoreId_.end());
       auto op = storeCtx.RequestPurchaseAsync(winrt::hstring(productW));
-
-      op.Completed([this, hDone, &purchaseDone](
-          winrt::Windows::Foundation::IAsyncOperation<StorePurchaseResult> const& operation,
-          winrt::Windows::Foundation::AsyncStatus asyncStatus) {
-        try {
-          if (asyncStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
-            auto result = operation.GetResults();
-            StorePurchaseStatus s = result.Status();
-            switch (s) {
-              case StorePurchaseStatus::Succeeded:        status_ = "Purchased"; break;
-              case StorePurchaseStatus::AlreadyPurchased: status_ = "AlreadyPurchased"; break;
-              case StorePurchaseStatus::NotPurchased:     status_ = "NotPurchased"; break;
-              case StorePurchaseStatus::NetworkError:     status_ = "NetworkError"; break;
-              case StorePurchaseStatus::ServerError:      status_ = "ServerError"; break;
-              default:                                    status_ = "Unknown"; break;
-            }
-            // Mesma proteção do fluxo de avaliação: se `ExtendedError()` lançar,
-            // o status já apurado (ex.: "Purchased") não pode ser perdido.
-            try {
-              extendedErrorValue_ = static_cast<uint32_t>(result.ExtendedError().value);
-            } catch (...) {
-              extendedErrorValue_ = 0;
-            }
-            extendedErrorStr_ = HResultToHex(extendedErrorValue_);
-            if (extendedErrorValue_ != 0) {
-              printf("[IAP-NATIVE] RequestPurchaseAsync extendedError = 0x%08X\n", extendedErrorValue_);
-            }
-          } else if (asyncStatus == winrt::Windows::Foundation::AsyncStatus::Canceled) {
-            status_ = "NotPurchased";
-            error_ = "Purchase canceled by user";
-          } else {
-            status_ = "Error";
-            error_ = "RequestPurchaseAsync operation failed";
-          }
-        } catch (const winrt::hresult_error& e) {
-          status_ = "Error";
-          error_ = "Exception in Completed: " + winrt::to_string(e.message());
-        } catch (...) {
-          status_ = "Error";
-          error_ = "Unknown exception in Completed handler";
+      const bool completed = WaitForStoreDialog(op);
+      LogStoreOperationDuration("RequestPurchaseAsync(STA)", start);
+      if (!completed) {
+        status_ = "Error";
+        error_ = "RequestPurchaseAsync wait failed or timed out";
+      } else if (op.Status() == AsyncStatus::Canceled) {
+        status_ = "NotPurchased";
+      } else {
+        auto result = op.GetResults();
+        StorePurchaseStatus s = result.Status();
+        switch (s) {
+          case StorePurchaseStatus::Succeeded:        status_ = "Purchased"; break;
+          case StorePurchaseStatus::AlreadyPurchased: status_ = "AlreadyPurchased"; break;
+          case StorePurchaseStatus::NotPurchased:     status_ = "NotPurchased"; break;
+          case StorePurchaseStatus::NetworkError:     status_ = "NetworkError"; break;
+          case StorePurchaseStatus::ServerError:      status_ = "ServerError"; break;
+          default:                                    status_ = "Unknown"; break;
         }
-        purchaseDone.store(true, std::memory_order_release);
-        ::SetEvent(hDone);
-      });
+        // Mesma proteção do fluxo de avaliação: se `ExtendedError()` lançar,
+        // o status já apurado (ex.: "Purchased") não pode ser perdido.
+        try {
+          extendedErrorValue_ = static_cast<uint32_t>(result.ExtendedError().value);
+        } catch (...) {
+          extendedErrorValue_ = 0;
+        }
+        if (extendedErrorValue_ != 0) {
+          printf("[IAP-NATIVE] RequestPurchaseAsync extendedError = 0x%08X\n", extendedErrorValue_);
+        }
+      }
     } catch (const winrt::hresult_error& e) {
       status_ = "Error";
-      error_ = "RequestPurchaseAsync threw: " + winrt::to_string(e.message());
-      ::CloseHandle(hDone);
-      return;
-    } catch (...) {
-      status_ = "Error";
-      error_ = "RequestPurchaseAsync threw unknown exception";
-      ::CloseHandle(hDone);
-      return;
+      error_ = "RequestPurchaseAsync failed: " + winrt::to_string(e.message());
+      extendedErrorValue_ = static_cast<uint32_t>(e.code());
     }
-
-    // Pump Win32 messages while waiting for the Store purchase UI to complete
-    MSG msg;
-    while (!purchaseDone.load(std::memory_order_acquire)) {
-      DWORD waitResult = ::MsgWaitForMultipleObjectsEx(
-          1, &hDone, 180000, QS_ALLINPUT, MWMO_ALERTABLE | MWMO_INPUTAVAILABLE);
-      if (waitResult == WAIT_OBJECT_0) {
-        break; // event signaled - operation complete
-      } else if (waitResult == WAIT_OBJECT_0 + 1) {
-        while (::PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
-          ::TranslateMessage(&msg);
-          ::DispatchMessage(&msg);
-        }
-      } else {
-        // Timeout or unexpected error
-        if (!purchaseDone.load()) {
-          status_ = "NetworkError";
-          error_ = "RequestPurchaseAsync timed out after 180s";
-        }
-        break;
-      }
-    }
-
-    LogStoreOperationDuration("RequestPurchaseAsync(STA)", purchaseStart);
-    ::CloseHandle(hDone);
+    extendedErrorStr_ = HResultToHex(extendedErrorValue_);
   }
 
 public:
@@ -1006,102 +1051,46 @@ private:
       printf("[IAP-NATIVE] RateAndReview no HWND provided - rating dialog may not display\n");
     }
 
-    HANDLE hDone = ::CreateEvent(nullptr, TRUE, FALSE, nullptr);
-    if (!hDone) {
-      status_ = "Error";
-      error_ = "CreateEvent failed";
-      return;
-    }
-
-    std::atomic<bool> reviewDone{false};
-    auto reviewStart = std::chrono::steady_clock::now();
-
+    const auto start = std::chrono::steady_clock::now();
     try {
       auto op = storeCtx.RequestRateAndReviewAppAsync();
-
-      op.Completed([this, hDone, &reviewDone](
-          winrt::Windows::Foundation::IAsyncOperation<StoreRateAndReviewResult> const& operation,
-          winrt::Windows::Foundation::AsyncStatus asyncStatus) {
-        try {
-          if (asyncStatus == winrt::Windows::Foundation::AsyncStatus::Completed) {
-            auto result = operation.GetResults();
-            StoreRateAndReviewStatus s = result.Status();
-            switch (s) {
-              case StoreRateAndReviewStatus::Succeeded:      status_ = "Succeeded"; break;
-              case StoreRateAndReviewStatus::CanceledByUser: status_ = "Canceled"; break;
-              case StoreRateAndReviewStatus::NetworkError:   status_ = "NetworkError"; break;
-              case StoreRateAndReviewStatus::Error:          status_ = "Error"; break;
-              default:                                       status_ = "Error"; break;
-            }
-            try {
-              wasUpdated_ = result.WasUpdated();
-            } catch (...) {
-              wasUpdated_ = false;
-            }
-            try {
-              extendedErrorValue_ = static_cast<uint32_t>(result.ExtendedError().value);
-            } catch (...) {
-              extendedErrorValue_ = 0;
-            }
-            if (extendedErrorValue_ != 0) {
-              printf("[IAP-NATIVE] RequestRateAndReviewAppAsync extendedError = 0x%08X\n", extendedErrorValue_);
-            }
-          } else if (asyncStatus == winrt::Windows::Foundation::AsyncStatus::Canceled) {
-            status_ = "Canceled";
-            error_ = "Rating dialog canceled by user";
-          } else {
-            status_ = "Error";
-            error_ = "RequestRateAndReviewAppAsync operation failed";
-          }
-        } catch (const winrt::hresult_error& e) {
-          status_ = "Error";
-          error_ = "Exception in Completed: " + winrt::to_string(e.message());
-        } catch (...) {
-          status_ = "Error";
-          error_ = "Unknown exception in Completed handler";
+      const bool completed = WaitForStoreDialog(op);
+      LogStoreOperationDuration("RequestRateAndReviewAppAsync(STA)", start);
+      if (!completed) {
+        status_ = "Error";
+        error_ = "RequestRateAndReviewAppAsync wait failed or timed out";
+      } else if (op.Status() == AsyncStatus::Canceled) {
+        status_ = "Canceled";
+      } else {
+        auto result = op.GetResults();
+        StoreRateAndReviewStatus s = result.Status();
+        switch (s) {
+          case StoreRateAndReviewStatus::Succeeded:      status_ = "Succeeded"; break;
+          case StoreRateAndReviewStatus::CanceledByUser: status_ = "Canceled"; break;
+          case StoreRateAndReviewStatus::NetworkError:   status_ = "NetworkError"; break;
+          case StoreRateAndReviewStatus::Error:          status_ = "Error"; break;
+          default:                                       status_ = "Error"; break;
         }
-        extendedErrorStr_ = HResultToHex(extendedErrorValue_);
-        reviewDone.store(true, std::memory_order_release);
-        ::SetEvent(hDone);
-      });
+        try {
+          wasUpdated_ = result.WasUpdated();
+        } catch (...) {
+          wasUpdated_ = false;
+        }
+        try {
+          extendedErrorValue_ = static_cast<uint32_t>(result.ExtendedError().value);
+        } catch (...) {
+          extendedErrorValue_ = 0;
+        }
+        if (extendedErrorValue_ != 0) {
+          printf("[IAP-NATIVE] RequestRateAndReviewAppAsync extendedError = 0x%08X\n", extendedErrorValue_);
+        }
+      }
     } catch (const winrt::hresult_error& e) {
       status_ = "Error";
-      error_ = "RequestRateAndReviewAppAsync threw: " + winrt::to_string(e.message());
-      extendedErrorStr_ = HResultToHex(static_cast<HRESULT>(e.code()));
+      error_ = "RequestRateAndReviewAppAsync failed: " + winrt::to_string(e.message());
       extendedErrorValue_ = static_cast<uint32_t>(e.code());
-      ::CloseHandle(hDone);
-      return;
-    } catch (...) {
-      status_ = "Error";
-      error_ = "RequestRateAndReviewAppAsync threw unknown exception";
-      ::CloseHandle(hDone);
-      return;
     }
-
-    // Pump mensagens Win32 enquanto o diálogo de avaliação da Store está aberto.
-    MSG msg;
-    while (!reviewDone.load(std::memory_order_acquire)) {
-      DWORD waitResult = ::MsgWaitForMultipleObjectsEx(
-          1, &hDone, 180000, QS_ALLINPUT, MWMO_ALERTABLE | MWMO_INPUTAVAILABLE);
-      if (waitResult == WAIT_OBJECT_0) {
-        break; // event signaled - operation complete
-      } else if (waitResult == WAIT_OBJECT_0 + 1) {
-        while (::PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
-          ::TranslateMessage(&msg);
-          ::DispatchMessage(&msg);
-        }
-      } else {
-        // Timeout or unexpected error
-        if (!reviewDone.load()) {
-          status_ = "Error";
-          error_ = "RequestRateAndReviewAppAsync timed out after 180s";
-        }
-        break;
-      }
-    }
-
-    LogStoreOperationDuration("RequestRateAndReviewAppAsync(STA)", reviewStart);
-    ::CloseHandle(hDone);
+    extendedErrorStr_ = HResultToHex(extendedErrorValue_);
   }
 
   uint32_t hwndLow_ = 0;

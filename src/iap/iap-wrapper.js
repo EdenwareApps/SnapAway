@@ -1,5 +1,6 @@
 ﻿const path = require('path');
 const fs = require('fs');
+const { performance } = require('node:perf_hooks');
 const { createRequire } = require('module');
 const runtimeRequire = createRequire(__filename);
 
@@ -10,6 +11,8 @@ const runtimeRequire = createRequire(__filename);
  */
 
 const useChildProcess = false;
+let operationLogger = null;
+let nextOperationId = 0;
 console.log('[IAP] useChildProcess:', useChildProcess, 'process.versions.electron:', process.versions.electron);
 
 function getDirectNativePaths() {
@@ -89,7 +92,7 @@ function getDirectNativeAddon() {
   return loadNativeModuleDirect();
 }
 
-async function resolveAddonCall(actionName, fn, ...args) {
+async function invokeAddonCall(actionName, fn, args) {
   let result;
   try {
     result = fn(...args);
@@ -121,6 +124,55 @@ async function resolveAddonCall(actionName, fn, ...args) {
   }
 
   throw new Error(`IAP addon returned unexpected non-object result for ${actionName}: ${typeof result}`);
+}
+
+function setOperationLogger(logger) {
+  operationLogger = logger;
+}
+
+function logOperation(details) {
+  try {
+    operationLogger(details);
+  } catch (_) {
+    // Logging must not change the outcome of a Store call.
+  }
+}
+
+async function resolveAddonCall(actionName, fn, ...args) {
+  if (!operationLogger || actionName === 'logCustomEvent') {
+    return invokeAddonCall(actionName, fn, args);
+  }
+
+  const operation = { operation: actionName, operationId: ++nextOperationId };
+  const start = performance.now();
+  logOperation({ ...operation, stage: 'start' });
+  let result;
+  let thrown;
+  let rejected = false;
+  try {
+    result = await invokeAddonCall(actionName, fn, args);
+    return result;
+  } catch (error) {
+    rejected = true;
+    thrown = error;
+    throw error;
+  } finally {
+    const errorCode = thrown?.code ?? result?.errorCode;
+    const hresult = thrown?.hresult ?? result?.hresult ?? result?.extendedErrorCode ?? result?.extendedError;
+    logOperation({
+      ...operation,
+      stage: rejected || result?.error || result?.initialized === false || Number(hresult)
+        ? 'error'
+        : 'complete',
+      durationMs: Math.round(performance.now() - start),
+      errorCode: Number.isInteger(errorCode) || /^[A-Z][A-Z0-9_]{1,31}$/.test(String(errorCode))
+        ? errorCode
+        : undefined,
+      hresult: Number.isInteger(hresult) || /^0x[0-9a-f]{1,8}$/i.test(String(hresult))
+        ? hresult
+        : undefined
+    });
+  }
 }
 
 function isNativeModuleAvailable() {
@@ -231,6 +283,7 @@ async function logCustomEvent(name) {
 }
 
 module.exports = {
+  setOperationLogger,
   checkOwnership,
   getLicenseInfo,
   requestPurchase,
