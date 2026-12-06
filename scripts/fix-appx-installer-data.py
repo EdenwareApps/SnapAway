@@ -31,17 +31,21 @@ def find_makeappx():
             return str(exe)
     return None
 
-def fix_appx_package():
+def fix_appx_package(appx_path=None):
     script_dir = Path(__file__).parent
     project_root = script_dir.parent
     
-    # Use the most recent APPX file (could be named with productName variations)
-    appx_files = sorted(project_root.joinpath('dist').glob('*.appx'), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not appx_files:
-        print('✗ Nenhum arquivo APPX encontrado em dist')
-        return False
-    appx_file = appx_files[0]
-    temp_dir = project_root / 'dist' / 'appx-temp-fix'
+    # Prefer an explicit package path so release preparation never mutates an
+    # older artifact just because it has the latest timestamp in dist/.
+    if appx_path:
+        appx_file = Path(appx_path).resolve()
+    else:
+        appx_files = sorted(project_root.joinpath('dist').glob('*.appx'), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not appx_files:
+            print('✗ Nenhum arquivo APPX encontrado em dist')
+            return False
+        appx_file = appx_files[0]
+    temp_dir = appx_file.parent / (appx_file.stem + '.appx-temp-fix')
     backup_file = Path(str(appx_file) + '.backup')
     
     # Check files exist
@@ -193,5 +197,5 @@ def fix_appx_package():
         return False
 
 if __name__ == '__main__':
-    success = fix_appx_package()
+    success = fix_appx_package(sys.argv[1] if len(sys.argv) > 1 else None)
     sys.exit(0 if success else 1)
