@@ -85,10 +85,12 @@ function focusWindow(hwnd) {
     try {
         const pointer = toHwndPointer(hwnd);
         if (!functions.IsWindow(pointer)) return false;
-        functions.ShowWindow(pointer, WindowConstants.SW_RESTORE);
+        // Restore/unminimize the target; the main process returns SnapAway to
+        // the foreground afterward so the wizard stays available.
+        functions.ShowWindow(pointer, 9);
         return !!functions.SetForegroundWindow(pointer);
     } catch (error) {
-        console.warn('[WINDOWS] Could not prepare onboarding target:', error);
+        console.warn('[WINDOWS] Could not focus onboarding target:', error);
         return false;
     }
 }

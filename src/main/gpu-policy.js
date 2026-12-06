@@ -118,7 +118,8 @@ function applyGpuFallback(app) {
   if (!state.disabled) return false;
 
   // Janela de recuperação expirou → limpa o flag e tenta HW accel de novo.
-  if (state.disabledAt && Date.now() - state.disabledAt > FALLBACK_RECOVERY_MS) {
+  if (state.tier < MAX_FALLBACK_TIER && state.disabledAt &&
+      Date.now() - state.disabledAt > FALLBACK_RECOVERY_MS) {
     console.warn('[GPU FALLBACK] Recovery window elapsed — retrying hardware acceleration.');
     writeFallbackState(app, { disabled: false, crashCount: 0, disabledAt: 0, tier: 0, bootCrashes: 0 });
     return false;

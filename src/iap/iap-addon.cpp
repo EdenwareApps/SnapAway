@@ -821,6 +821,7 @@ private:
       // / RaiseException — ELECTRON-19/W/10/13/16/18). Diferente do Execute() do
       // AsyncWorker, aqui NÃO existe o try/catch do node-addon-api.
       try {
+        winrt::check_hresult(hr);
         DoRunPurchaseOnSTA();
       } catch (...) {
         status_ = "Error";
@@ -1009,6 +1010,7 @@ private:
       const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
       // Exceção que escape do corpo da std::thread chama std::terminate.
       try {
+        winrt::check_hresult(hr);
         DoRunRateAndReviewOnSTA();
       } catch (...) {
         status_ = "Error";

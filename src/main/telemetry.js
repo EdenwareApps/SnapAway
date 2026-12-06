@@ -179,6 +179,7 @@ const SENTRY_ISSUE_EVENTS = new Set([
   'app.render-process-gone',
   'window.render-process-gone',
   'app.child-process-gone',
+  'app.process-recovery',
   'process.uncaughtException',
   'process.unhandledRejection'
 ]);
@@ -238,6 +239,9 @@ function initMainTelemetry(app, options = {}) {
     applyScope(scope => {
       scope.setTag('process', 'main');
       scope.setTag('installContext', options.isStoreInstall ? 'store' : 'standalone');
+      scope.setTag('startupMode', options.startupMode || 'normal');
+      scope.setTag('gpuFallbackTier', String(options.gpuPolicyFlags?.fallbackTier || 0));
+      scope.setTag('lifecycle', app.isReady() ? 'running' : 'startup');
       scope.setContext('gpuPolicy', Object.assign({}, options.gpuPolicyFlags || {}, {
         fallback: options.gpuPolicyState || null
       }));
@@ -250,6 +254,8 @@ function initMainTelemetry(app, options = {}) {
         isPackaged: app.isPackaged
       });
     });
+    app.once('ready', () => applyScope(scope => scope.setTag('lifecycle', 'running')));
+    app.once('before-quit', () => applyScope(scope => scope.setTag('lifecycle', 'quitting')));
 
     captureTelemetryEvent('telemetry.initialized', {
       startupMode: options.startupMode || 'normal',
@@ -317,6 +323,32 @@ function normalizeProcessGoneDetails(eventName, details) {
   return Object.assign({}, details, { reason: details.killed ? 'killed' : 'crashed' });
 }
 
+const PROCESS_TYPE_TAGS = new Set(['renderer', 'gpu', 'utility', 'network', 'plugin', 'zygote', 'other']);
+const PROCESS_REASON_TAGS = new Set(['crashed', 'abnormal-exit', 'oom', 'killed', 'clean-exit', 'launch-failed', 'other']);
+const LIFECYCLE_TAGS = new Set(['startup', 'running', 'quitting', 'unknown']);
+const RECOVERY_TAGS = new Set(['expected', 'scheduled', 'recovered', 'not-recovered', 'not-applicable', 'unknown']);
+
+function boundedTag(value, allowed, fallback = 'other') {
+  const normalized = String(value || '').toLowerCase();
+  return allowed.has(normalized) ? normalized : fallback;
+}
+
+function processTypeForTag(details) {
+  return boundedTag(details && details.type, PROCESS_TYPE_TAGS);
+}
+
+function processReasonForTag(details) {
+  return boundedTag(details && details.reason, PROCESS_REASON_TAGS);
+}
+
+function lifecycleForTag(details) {
+  return boundedTag(details && (details.lifecyclePhase || details.lifecycle), LIFECYCLE_TAGS, 'unknown');
+}
+
+function recoveryForTag(details) {
+  return boundedTag(details && details.recoveryStatus, RECOVERY_TAGS, 'unknown');
+}
+
 function captureTelemetryEvent(eventName, details = {}, options = {}) {
   const sanitizedDetails = sanitizeTelemetryDetails(normalizeProcessGoneDetails(eventName, details));
   writePersistentTelemetryLog(eventName, sanitizedDetails);
@@ -342,12 +374,37 @@ function captureTelemetryEvent(eventName, details = {}, options = {}) {
         if (sanitizedDetails && sanitizedDetails.exitCode !== undefined) {
           scope.setTag('processExitCode', String(sanitizedDetails.exitCode));
         }
+        if (PROCESS_GONE_EVENTS.has(eventName) || eventName === 'app.process-recovery') {
+          scope.setTag('processType', processTypeForTag(sanitizedDetails));
+          scope.setTag('processReason', processReasonForTag(sanitizedDetails));
+          scope.setTag('lifecyclePhase', lifecycleForTag(sanitizedDetails));
+          scope.setTag('recoveryStatus', recoveryForTag(sanitizedDetails));
+          if (sanitizedDetails && sanitizedDetails.windowsBuild !== null && sanitizedDetails.windowsBuild !== undefined && Number.isFinite(Number(sanitizedDetails.windowsBuild))) {
+            scope.setTag('windowsBuild', String(Number(sanitizedDetails.windowsBuild)));
+          }
+          const fallbackTier = Number(sanitizedDetails && (sanitizedDetails.gpuFallbackTier ?? sanitizedDetails.gpuPolicy?.tier));
+          if (Number.isFinite(fallbackTier)) {
+            scope.setTag('gpuFallbackTier', String(Math.max(0, Math.min(2, fallbackTier))));
+          }
+          if (sanitizedDetails && sanitizedDetails.uptimeBucket) {
+            scope.setTag('uptimeBucket', String(sanitizedDetails.uptimeBucket));
+          }
+        }
       }
       if (scope && typeof scope.setFingerprint === 'function') {
         // Agrupa cada tipo de evento no seu próprio issue (ex.:
         // "window.render-process-gone"), em vez de todos caírem num único
         // issue "withTelemetryScope" (ELECTRON-3) — o stack é idêntico p/ todos.
-        scope.setFingerprint([eventName]);
+        if (PROCESS_GONE_EVENTS.has(eventName) || eventName === 'app.process-recovery') {
+          scope.setFingerprint([
+            eventName,
+            processTypeForTag(sanitizedDetails),
+            processReasonForTag(sanitizedDetails),
+            recoveryForTag(sanitizedDetails)
+          ]);
+        } else {
+          scope.setFingerprint([eventName]);
+        }
       }
       if (scope && typeof scope.setLevel === 'function') {
         scope.setLevel('info');

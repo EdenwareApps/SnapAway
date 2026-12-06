@@ -59,8 +59,8 @@
   let onboardingStartupDone = false;
   let onboardingStartupMessage = '';
   // Onboarding guiado: 1 = escolher a janela-alvo, 2 = aprender a ocultar,
-  // 3 = aprender a restaurar, 4 = concluído. As etapas de prática recebem os
-  // mesmos atalhos globais usados no funcionamento normal do app.
+  // 3 = aprender a restaurar, 4 = concluído. A prática recebe os próprios
+  // eventos dos atalhos globais usados no funcionamento normal.
   let onboardingStep = 1;
   let onboardingTarget = null;
   let onboardingTargetKey = '';
@@ -123,8 +123,7 @@
   // Ctrl/Alt/Shift/Win dos dois lados).
   $: onboardingKeyboard = highlightKeyboardKeys(onboardingHighlight);
 
-  // Se o wizard for encerrado por qualquer caminho, o roteamento especial dos
-  // atalhos globais precisa ser desligado.
+  // Se o wizard for encerrado, desligue o roteamento especial dos atalhos.
   $: if (!isFirstRun && onboardingShortcutPracticeActive) endOnboardingPractice();
 
   function t(key, params = []) {
@@ -151,7 +150,8 @@
   }
 
   // --- Onboarding: prática com a tecla física -------------------------------
-  // Mantém os mesmos atalhos globais ativos e encaminha suas ações ao wizard.
+  // Os atalhos continuam globais; o processo principal encaminha o tipo da ação
+  // ao wizard para evitar executar o hide/show normal do próprio SnapAway.
   async function beginOnboardingPractice() {
     if (onboardingShortcutPracticeActive) return;
     onboardingShortcutPracticeActive = true;
@@ -243,9 +243,12 @@
     if (!onboardingTarget) return;
     const target = onboardingTarget;
     onboardingWindowStatus = '';
-    if (window.api && window.api.focusWindow && !(await window.api.focusWindow(target.hwnd))) {
-      onboardingWindowStatus = 'Não foi possível preparar a janela escolhida. Restaure-a e tente novamente.';
-      return;
+    if (window.api && window.api.focusWindow) {
+      const focused = await window.api.focusWindow(target.hwnd);
+      if (!focused) {
+        onboardingWindowStatus = 'Não foi possível trazer a janela escolhida para a frente. Se ela estiver aberta, restaure-a e tente selecionar novamente.';
+        return;
+      }
     }
     await beginOnboardingPractice();
     await addFilter(target);
@@ -1499,7 +1502,9 @@
             <h2>{t('WELCOME_TO_SNAPAWAY')}</h2>
             <p>{t('ONBOARDING_STEP_1')}</p>
             <p class="onboarding-step-copy">{t('ONBOARDING_STEP_2')}</p>
-            {#if onboardingWindowStatus}<p class="onboarding-window-status" role="status">{onboardingWindowStatus}</p>{/if}
+            {#if onboardingWindowStatus}
+              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
+            {/if}
             {#if onboardingCandidates.length === 0}
               <div class="onboarding-empty-targets" role="status">
                 <i class="fas fa-circle-info" aria-hidden="true"></i>
@@ -1558,7 +1563,9 @@
                 </div>
               {/each}
             </div>
-            {#if onboardingWindowStatus}<p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>{/if}
+            {#if onboardingWindowStatus}
+              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
+            {/if}
             {#if onboardingMisses >= 3}
               <button class="onboarding-skip" on:click={skipOnboardingPractice}>{t('NOT_NOW') || 'Not now'}</button>
             {/if}
@@ -1567,7 +1574,9 @@
               <i class="fas fa-check-circle" aria-hidden="true"></i>
               <h2>{t('ONBOARDING_READY') || 'All set!'}</h2>
             </div>
-            {#if onboardingWindowStatus}<p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>{/if}
+            {#if onboardingWindowStatus}
+              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
+            {/if}
             <p class="onboarding-startup-copy">{t('ONBOARDING_STARTUP_HINT') || 'If you want, SnapAway can start with Windows.'}</p>
             {#if onboardingStartupMessage}
               <p class="onboarding-startup-status">{onboardingStartupMessage}</p>
@@ -2121,6 +2130,7 @@
 
   .onboarding-key.is-space {
     flex: 0 0 38%;
+    width: 38%;
     min-width: 10rem;
     color: ButtonText;
     background: color-mix(in srgb, ButtonText 12%, Field);
@@ -2130,25 +2140,28 @@
     letter-spacing: .08em;
   }
 
-  .onboarding-key.is-space.is-target { color: HighlightText; }
-
-  .onboarding-keyboard-row:last-child .onboarding-key:not(.is-space) { flex: 0 0 9%; }
-  .onboarding-keyboard-row:last-child .onboarding-key.is-space { flex: 0 0 38%; }
-
-  @media (max-width: 520px) {
-    .onboarding-keyboard-row:last-child .onboarding-key:not(.is-space) { flex-basis: 8%; }
-    .onboarding-keyboard-row:last-child .onboarding-key.is-space { flex-basis: 42%; min-width: 7rem; }
+  .onboarding-key.is-space.is-target {
+    color: HighlightText;
   }
 
-  .onboarding-window-status {
-    min-height: 2.4em;
-    margin: .5rem 0;
-    padding: .55rem .7rem;
-    border: 1px solid color-mix(in srgb, Highlight 45%, ButtonBorder);
-    border-radius: 7px;
-    background: color-mix(in srgb, Highlight 12%, Canvas);
-    line-height: 1.4;
-    font-size: .86rem;
+  .onboarding-keyboard-row:last-child .onboarding-key:not(.is-space) {
+    flex: 0 0 9%;
+  }
+
+  .onboarding-keyboard-row:last-child .onboarding-key.is-space {
+    flex: 0 0 38%;
+    width: 38%;
+  }
+
+  @media (max-width: 520px) {
+    .onboarding-keyboard-row:last-child .onboarding-key:not(.is-space) {
+      flex-basis: 8%;
+    }
+    .onboarding-keyboard-row:last-child .onboarding-key.is-space {
+      flex-basis: 42%;
+      width: 42%;
+      min-width: 7rem;
+    }
   }
 
   .onboarding-key.is-target {
@@ -2179,6 +2192,17 @@
 
   .onboarding-press-copy {
     font-weight: 600;
+  }
+
+  .onboarding-window-status {
+    min-height: 2.4em;
+    margin: .5rem 0;
+    padding: .55rem .7rem;
+    border: 1px solid color-mix(in srgb, Highlight 45%, ButtonBorder);
+    border-radius: 7px;
+    background: color-mix(in srgb, Highlight 12%, Canvas);
+    line-height: 1.4;
+    font-size: .86rem;
   }
 
   .onboarding-ready {

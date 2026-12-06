@@ -1,21 +1,11 @@
 ﻿const { app, BrowserWindow, dialog, globalShortcut, ipcMain, session, shell, Menu, Tray, screen, protocol, nativeImage, nativeTheme } = require('electron');
-// ELECTRON-17: V8 12.0 can abort in GetTypeName when formatting a CallSite.
-// Read the individual frame fields to retain usable diagnostic stacks.
-if (process.platform === 'win32' && process.versions.electron?.startsWith('28.') &&
-    typeof Error.prepareStackTrace !== 'function') {
-    Error.prepareStackTrace = (error, frames) => {
-        const headline = Error.prototype.toString.call(error);
-        const lines = frames.map(frame => {
-            const file = frame.getFileName() || frame.getScriptNameOrSourceURL() || '<anonymous>';
-            const line = frame.getLineNumber();
-            const column = frame.getColumnNumber();
-            const location = frame.isNative() ? 'native' : (line ? `${file}:${line}:${column || 1}` : file);
-            const name = frame.getFunctionName();
-            return name ? `    at ${name} (${location})` : `    at ${location}`;
-        });
-        return [headline, ...lines].join('\n');
-    };
+const { splitElevatedWindowResult } = require('./elevated-window-result');
+const locked = app.requestSingleInstanceLock();
+if (!locked) {
+    app.exit(0);
+    process.exit(0);
 }
+require('./startup-recovery').armStartupRecovery(app);
 
 // koffi is a production dependency (window enumeration uses it too).
 // Wrapped in try/catch only for resilience in edge cases.
@@ -587,24 +577,47 @@ function captureMemorySnapshot(source = 'timer') {
 }
 
 function getCrashDiagnostics(details) {
+    const uptimeMs = Math.max(0, Math.round(process.uptime() * 1000));
+    const uptimeBucket = uptimeMs < 60000 ? 'under-1m'
+        : uptimeMs < 5 * 60000 ? '1-5m'
+        : uptimeMs < 30 * 60000 ? '5-30m' : 'over-30m';
+    const windowsMatch = process.platform === 'win32' ? /^\d+\.\d+\.(\d+)/.exec(os.release() || '') : null;
     return Object.assign({}, details || {}, {
         uiMode: global.uiMode,
         currentState: global.currentState,
         filterCount: config && Array.isArray(config.filters) ? config.filters.length : 0,
         hiddenWindowCount: config && Array.isArray(config.hiddenWindows) ? config.hiddenWindows.length : 0,
-        memory: lastMemorySnapshot
+        memory: lastMemorySnapshot,
+        uptimeMs,
+        uptimeBucket,
+        lifecyclePhase: app.isQuiting ? 'quitting' : (app.isReady() ? 'running' : 'startup'),
+        windowsVersion: os.release(),
+        windowsBuild: windowsMatch ? Number(windowsMatch[1]) : null,
+        gpuFallbackTier: gpuPolicyFlags.fallbackTier || 0
     });
+}
+
+function reportRendererRecovery(status, reason, attempt) {
+    const details = getCrashDiagnostics({
+        type: 'renderer',
+        reason: reason || 'unknown',
+        recoveryStatus: status,
+        recoveryAttempt: attempt
+    });
+    if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
+        telemetry.captureTelemetryEvent('app.process-recovery', details, { sendToSentry: true });
+    }
 }
 
 // Recarrega a página quando o renderer morre de verdade: sem isso a janela fica
 // em branco até o usuário reabrir o app. O limite por janela de tempo evita
 // entrar em loop de reload quando o crash é determinístico.
 function recoverRenderer(webContents, details) {
-    if (app.isQuiting) return;
-    if (!details || !RENDERER_RECOVERY_REASONS.has(details.reason)) return;
+    if (app.isQuiting) return 'not-recovered';
+    if (!details || !RENDERER_RECOVERY_REASONS.has(details.reason)) return 'not-applicable';
 
     const target = webContents && !webContents.isDestroyed() ? webContents : null;
-    if (!target) return;
+    if (!target) return 'not-recovered';
 
     const now = Date.now();
     rendererRecoveryAttempts = rendererRecoveryAttempts.filter(at => now - at < RENDERER_RECOVERY_WINDOW_MS);
@@ -612,7 +625,8 @@ function recoverRenderer(webContents, details) {
     if (rendererRecoveryAttempts.length >= RENDERER_RECOVERY_MAX_ATTEMPTS) {
         console.error('[MAIN] Renderer crash loop detected, giving up on reload');
         appendIapTrace('app.renderer-recovery.gave-up', { attempts: rendererRecoveryAttempts.length, reason: details.reason });
-        return;
+        reportRendererRecovery('not-recovered', details.reason, rendererRecoveryAttempts.length);
+        return 'not-recovered';
     }
 
     rendererRecoveryAttempts.push(now);
@@ -620,13 +634,30 @@ function recoverRenderer(webContents, details) {
     console.warn(`[MAIN] Reloading renderer after crash (attempt ${attempt}/${RENDERER_RECOVERY_MAX_ATTEMPTS})`);
     appendIapTrace('app.renderer-recovery.reload', { attempt, reason: details.reason });
 
+    let outcomeReported = false;
+    let recoveryTimer = null;
+    const finishRecovery = status => {
+        if (outcomeReported) return;
+        outcomeReported = true;
+        if (recoveryTimer) clearTimeout(recoveryTimer);
+        if (!target.isDestroyed()) target.removeListener('did-finish-load', onRecovered);
+        reportRendererRecovery(status, details.reason, attempt);
+    };
+    const onRecovered = () => finishRecovery('recovered');
+    target.once('did-finish-load', onRecovered);
+    recoveryTimer = setTimeout(() => finishRecovery('not-recovered'), 30000);
+    if (typeof recoveryTimer.unref === 'function') recoveryTimer.unref();
+
     setTimeout(() => {
         try {
             if (!target.isDestroyed()) target.reload();
+            else finishRecovery('not-recovered');
         } catch (error) {
             console.error('[MAIN] Renderer recovery reload failed:', error && error.message ? error.message : error);
+            finishRecovery('not-recovered');
         }
     }, RENDERER_RECOVERY_DELAY_MS);
+    return 'scheduled';
 }
 
 function getHelperCandidates() {
@@ -910,41 +941,20 @@ async function runElevatedActionOneShot(action, params = {}) {
 async function handleElevatedBatchHide(hwnds, trace = null) {
     if (!Array.isArray(hwnds) || hwnds.length === 0) return { succeeded: [], failed: [] };
     try {
-        // Vai DIRETO ao UAC — o próprio prompt de elevação é a confirmação.
-        // Sem diálogo de confirmação do app (fix 1.1.2).
-        const decimalHwnds = hwnds.map(h => hwndToDecimalString(h)).join(',');
-        const elevatedResult = await runElevatedAction('hide-window', { hwnds: decimalHwnds });
-        const failed = (elevatedResult && Array.isArray(elevatedResult.failed))
-            ? new Set(elevatedResult.failed.map(f => String(f)))
-            : new Set();
-        // Só as janelas efetivamente ocultadas recebem o bookkeeping; as que
-        // falharam permanecem visíveis e não são marcadas como ocultas.
-        const succeeded = hwnds.filter(h => {
-            const dec = String(hwndToDecimalString(h));
-            return !failed.has(dec) && !failed.has(String(h));
-        });
-        for (const hwndStr of succeeded) {
-            await system.markElevatedHidden(hwndStr);
+        const result = await runElevatedAction('hide-window', { hwnds: hwnds.join(',') });
+        const reported = splitElevatedWindowResult(hwnds, result, 'HIDE_FAILED', hwndToDecimalString);
+        const succeeded = [];
+        const failed = [...reported.failed];
+        for (const hwnd of reported.succeeded) {
+            if (await system.markElevatedHidden(hwnd)) succeeded.push(hwnd);
+            else failed.push(hwnd);
         }
-        if (succeeded.length > 0) {
-            console.log('[MAIN] Elevated batch hide succeeded for', succeeded.length, 'of', hwnds.length, 'window(s)');
-        }
-        if (failed.size > 0) {
-            console.warn('[MAIN] Elevated batch hide failed for', failed.size, 'window(s):', Array.from(failed).join(','));
-        }
-        for (const hwndStr of succeeded) {
-            markTransitionWindow(trace, hwndStr, '', 'elevated-hidden');
-        }
-        for (const hwndStr of hwnds) {
-            const dec = String(hwndToDecimalString(hwndStr));
-            if (failed.has(dec) || failed.has(String(hwndStr))) {
-                markTransitionWindow(trace, hwndStr, '', 'elevated-failed');
-            }
-        }
-        return { succeeded, failed: Array.from(failed) };
+        for (const hwnd of succeeded) markTransitionWindow(trace, hwnd, '', 'elevated-hidden');
+        for (const hwnd of failed) markTransitionWindow(trace, hwnd, '', 'elevated-hide-failed');
+        return { succeeded, failed, result };
     } catch (error) {
-        console.error('[MAIN] Error during elevated batch hide:', error);
-        return { succeeded: [], failed: [] };
+        console.error('[MAIN] Elevated hide failed:', error);
+        return { succeeded: [], failed: hwnds };
     }
 }
 
@@ -953,39 +963,20 @@ async function handleElevatedBatchHide(hwnds, trace = null) {
 async function handleElevatedBatchShow(hwnds, trace = null) {
     if (!Array.isArray(hwnds) || hwnds.length === 0) return { succeeded: [], failed: [] };
     try {
-        const decimalHwnds = hwnds.map(h => hwndToDecimalString(h)).join(',');
-        const elevatedResult = await runElevatedAction('show-window', { hwnds: decimalHwnds });
-        const failed = (elevatedResult && Array.isArray(elevatedResult.failed))
-            ? new Set(elevatedResult.failed.map(f => String(f)))
-            : new Set();
-        // Só finaliza o bookkeeping das janelas efetivamente restauradas; as
-        // que falharam permanecem rastreadas para uma nova tentativa.
-        const succeeded = hwnds.filter(h => {
-            const dec = String(hwndToDecimalString(h));
-            return !failed.has(dec) && !failed.has(String(h));
-        });
-        for (const hwndStr of succeeded) {
-            await system.showSpecificWindow(hwndStr);
+        const result = await runElevatedAction('show-window', { hwnds: hwnds.join(',') });
+        const reported = splitElevatedWindowResult(hwnds, result, 'SHOW_FAILED', hwndToDecimalString);
+        const succeeded = [];
+        const failed = [...reported.failed];
+        for (const hwnd of reported.succeeded) {
+            if (await system.showSpecificWindow(hwnd)) succeeded.push(hwnd);
+            else failed.push(hwnd);
         }
-        if (succeeded.length > 0) {
-            console.log('[MAIN] Elevated batch show succeeded for', succeeded.length, 'of', hwnds.length, 'window(s)');
-        }
-        if (failed.size > 0) {
-            console.warn('[MAIN] Elevated batch show failed for', failed.size, 'window(s):', Array.from(failed).join(','));
-        }
-        for (const hwndStr of succeeded) {
-            markTransitionWindow(trace, hwndStr, '', 'elevated-shown');
-        }
-        for (const hwndStr of hwnds) {
-            const dec = String(hwndToDecimalString(hwndStr));
-            if (failed.has(dec) || failed.has(String(hwndStr))) {
-                markTransitionWindow(trace, hwndStr, '', 'elevated-show-failed');
-            }
-        }
-        return { succeeded, failed: Array.from(failed) };
+        for (const hwnd of succeeded) markTransitionWindow(trace, hwnd, '', 'elevated-shown');
+        for (const hwnd of failed) markTransitionWindow(trace, hwnd, '', 'elevated-show-failed');
+        return { succeeded, failed, result };
     } catch (error) {
-        console.error('[MAIN] Error during elevated batch show:', error);
-        return { succeeded: [], failed: [] };
+        console.error('[MAIN] Elevated show failed:', error);
+        return { succeeded: [], failed: hwnds };
     }
 }
 
@@ -1658,12 +1649,7 @@ process.on('SIGTERM', () => {
     appendIapTrace('process.sigterm', null);
 });
 
-const locked = app.requestSingleInstanceLock();
-if (!locked) {
-    console.log('Another instance is already running');
-    app.quit();
-    process.exit(0);
-}
+system.recoverHiddenWindows();
 
 app.on('second-instance', (event, commandLine, workingDirectory) => {
     console.log('[MAIN] Second instance detected - current state:', global.currentState, 'UI mode:', global.uiMode);
@@ -2449,9 +2435,9 @@ async function handleOverlayClick(hwndStr) {
         const hideResult = await system.enableHideState(hwndStr)
         if (hideResult && hideResult.requiresElevation) {
             console.log('[OVERLAY] target window requires elevation to hide, elevating');
-            const elevatedResult = await runElevatedAction('hide-window', { hwnd: hwndStr });
-            if (!elevatedResult || !elevatedResult.success) {
-                console.warn('[OVERLAY] elevated hide failed:', elevatedResult && elevatedResult.message ? elevatedResult.message : 'unknown');
+            const { succeeded, result } = await handleElevatedBatchHide([hwndStr]);
+            if (!succeeded.length) {
+                console.warn('[OVERLAY] elevated hide failed:', result?.message || 'unknown');
             }
         }
     } catch (error) {
@@ -2474,7 +2460,7 @@ async function handleOverlayClick(hwndStr) {
 }
 
 function startTitlebarOverlay() {
-    if (process.platform !== 'win32') return
+    if (process.platform !== 'win32' || process.env.SNAPAWAY_SAFE_MODE === '1') return
     // Opt-in explícito: o padrão é desligado, então só uma config `true` liga.
     if (config.showTitlebarOverlay !== true) {
         console.log('[OVERLAY] disabled by config')
@@ -3328,8 +3314,9 @@ ipcMain.on('force-auth-resize', () => {
 // Rede de segurança: se o renderer recarregar ou travar durante a prática do
 // onboarding, os atalhos não podem ficar mortos até o app ser reiniciado.
 let shortcutsPausedWatchdog = null;
-// Enquanto o renderer grava uma tecla nos ajustes, os atalhos ficam
-// desregistrados. A prática do onboarding mantém os atalhos registrados.
+// Enquanto o renderer grava uma tecla (ou o onboarding ensina a tecla na
+// prática) os atalhos precisam ficar desregistrados. A prática do onboarding
+// mantém os atalhos globais ativos e apenas roteia os eventos ao wizard.
 let shortcutsPaused = false;
 
 function dispatchHideShowShortcut(state) {
@@ -4001,6 +3988,17 @@ ipcMain.handle('icon-failure', (event, process, src) => system.iconFailure(proce
 ipcMain.handle('hash-pin', (event, pin) => hashPin(pin));
 ipcMain.handle('get-language', () => lang.toObject());
 ipcMain.handle('get-languages', () => lang.availableLanguages());
+ipcMain.handle('focus-window', (event, hwnd) => {
+    const focused = system.focusWindow ? system.focusWindow(hwnd) : true;
+    // Restore/raise the selected app first, then return SnapAway to the front.
+    // The target stays visible directly behind the wizard, and the renderer
+    // keeps keyboard focus for the guided shortcut practice.
+    if (focused && global.window && !global.window.isDestroyed()) {
+        global.window.show();
+        global.window.focus();
+    }
+    return focused;
+});
 ipcMain.handle('get-processes', async (event, includeHidden = false) => {
     // By default, use config.hideSystemWindows; allow callers to override when needed
     const skipHiddenWindows = includeHidden ? false : config.hideSystemWindows;
@@ -4494,28 +4492,20 @@ ipcMain.handle('get-current-state', () => ({
     state: global.currentState,
     maximized: isWindowMaximized()
 }));
-ipcMain.handle('focus-window', (event, hwnd) => {
-    const focused = system.focusWindow ? system.focusWindow(hwnd) : true;
-    // Keep SnapAway in front for keyboard practice after restoring the target.
-    if (focused && global.window && !global.window.isDestroyed()) {
-        global.window.show();
-        global.window.focus();
-    }
-    return focused;
-});
 ipcMain.handle('launch-url', (event, url) => shell.openExternal(url));
 ipcMain.on('update-config', (event, newConfig) => updateConfig(newConfig));
 ipcMain.handle('hide-specific-window', async (event, hwnd) => {
     try {
         console.log('[MAIN] Hiding specific window with HWND:', hwnd);
-        const result = await system.hideSpecificWindow(hwnd);
+        let result = await system.hideSpecificWindow(hwnd);
         if (result && result.requiresElevation) {
             // Go straight to the elevated helper — the UAC prompt is the
             // confirmation; an extra "ask admin?" dialog only slows down hiding.
-            const elevatedResult = await runElevatedAction('hide-window', { hwnd });
-            if (!elevatedResult || !elevatedResult.success) {
-                return elevatedResult || { success: false, code: 'HELPER_FAILED', message: 'Helper elevado não conseguiu ocultar a janela.' };
+            const { succeeded, result: elevatedResult } = await handleElevatedBatchHide([hwnd]);
+            if (!succeeded.length) {
+                return { success: false, code: elevatedResult?.code || elevatedResult?.error || 'HELPER_FAILED', message: elevatedResult?.message };
             }
+            result = { success: true };
         }
         // Update notification badge after hiding specific window
         updateNotificationBadge();
@@ -4529,7 +4519,11 @@ ipcMain.handle('hide-specific-window', async (event, hwnd) => {
 ipcMain.handle('show-specific-window', async (event, hwnd) => {
     try {
         console.log('[MAIN] Showing specific window with HWND:', hwnd);
-        const result = await system.showSpecificWindow(hwnd);
+        let result = await system.showSpecificWindow(hwnd);
+        if (!result && system.needsElevatedWindowRestore(hwnd)) {
+            const { succeeded } = await handleElevatedBatchShow([hwnd]);
+            result = succeeded.length === 1;
+        }
         // Update notification badge after showing specific window
         updateNotificationBadge();
         return result;
@@ -6226,6 +6220,7 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', (event) => {
+    app.isQuiting = true;
     stopTitlebarOverlay()
     stopElevatedHelperServer()
 
@@ -6356,21 +6351,33 @@ app.on('child-process-gone', (event, details) => {
     if (details && details.type === 'GPU' && ['crashed', 'abnormal-exit', 'oom'].includes(details.reason)) {
         childGonePayload.fallbackRelaunchScheduled = recordGpuCrashForFallback('child-process-gone') === true;
     }
-    console.error('[MAIN] child-process-gone:', childGonePayload);
-    appendIapTrace('app.child-process-gone', childGonePayload);
+    const enrichedChildGone = getCrashDiagnostics(childGonePayload);
+    if (details && ['killed', 'clean-exit', 'launch-failed'].includes(details.reason)) {
+        enrichedChildGone.recoveryStatus = 'expected';
+    } else if (details && String(details.type || '').toLowerCase() === 'renderer' && RENDERER_RECOVERY_REASONS.has(details.reason)) {
+        enrichedChildGone.recoveryStatus = 'scheduled';
+    } else if (childGonePayload && childGonePayload.fallbackRelaunchScheduled) {
+        enrichedChildGone.recoveryStatus = 'scheduled';
+    } else if (details && details.reason) {
+        enrichedChildGone.recoveryStatus = 'not-recovered';
+    } else {
+        enrichedChildGone.recoveryStatus = 'not-applicable';
+    }
+    console.error('[MAIN] child-process-gone:', enrichedChildGone);
+    appendIapTrace('app.child-process-gone', enrichedChildGone);
     if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
-        telemetry.captureTelemetryEvent('app.child-process-gone', childGonePayload);
+        telemetry.captureTelemetryEvent('app.child-process-gone', enrichedChildGone);
     }
 });
 
 app.on('render-process-gone', (event, webContents, details) => {
-    const payload = getCrashDiagnostics(details);
+    const recoveryStatus = recoverRenderer(webContents, details);
+    const payload = Object.assign(getCrashDiagnostics(details), { recoveryStatus });
     console.error('[MAIN] app render-process-gone:', payload);
     appendIapTrace('app.render-process-gone', payload);
     if (telemetry && typeof telemetry.captureTelemetryEvent === 'function') {
         telemetry.captureTelemetryEvent('app.render-process-gone', payload);
     }
-    recoverRenderer(webContents, details);
 });
 
 app.on('gpu-process-crashed', (event, killed) => {
