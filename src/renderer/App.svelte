@@ -77,12 +77,7 @@
   $: hideShortcut = (config && config.hideKey) ? config.hideKey : 'F6';
   $: showShortcut = (config && config.showKey) ? config.showKey : 'Ctrl+F6';
   $: aboutUrl = (config && config.aboutUrl) ? config.aboutUrl : 'https://edenware.app/snapaway';
-  // Janelas que podem virar alvo do onboarding.
-  // O wizard cria um filtro de processo (é o que o filtro "Proteger" faz), então
-  // a lista tem uma entrada por processo — a mesma unidade que o filtro
-  // realmente expressa. Antes era uma entrada por HWND: janelas internas do
-  // shell (ApplicationFrameWindow, ThumbnailDeviceHelperWnd, ...) não têm título e
-  // apareciam como dezenas de "explorer.exe" idênticos.
+  // Uma entrada por processo, usando sua primeira janela visível com título.
   $: onboardingCandidates = buildOnboardingCandidates(processes);
 
   function normalizeProcessName(name) {
@@ -92,20 +87,16 @@
   function buildOnboardingCandidates(list) {
     const groups = new Map();
     for (const proc of list || []) {
-      if (!proc || !proc.hwnd) continue;
+      if (!proc?.hwnd || !proc.isVisible) continue;
       const processKey = normalizeProcessName(proc.process);
       if (!processKey || processKey === 'snapaway') continue;
       const title = typeof proc.title === 'string' ? proc.title.trim() : '';
-      const current = groups.get(processKey);
-      // O rótulo é a janela mais descritiva do processo; sem nenhuma janela com
-      // título sobra só janela interna do shell, que não serve de alvo.
-      if (!current || (!current.title && title) || (title && title.length > current.title.length)) {
+      if (title && !groups.has(processKey)) {
         groups.set(processKey, { window: proc, title });
       }
     }
     const candidates = [];
     for (const group of groups.values()) {
-      if (!group.title) continue;
       candidates.push({
         ...group.window,
         title: group.title,
@@ -166,12 +157,8 @@
     if (onboardingDemoHidden) {
       try {
         const restored = await showMatchingWindows(onboardingTarget);
-        const focused = restored && window.api && window.api.focusWindow
-          ? await window.api.focusWindow(onboardingTarget.hwnd)
-          : restored;
-        const visibleAgain = restored && focused;
-        onboardingDemoHidden = !visibleAgain;
-        onboardingWindowStatus = visibleAgain
+        onboardingDemoHidden = !restored;
+        onboardingWindowStatus = restored
           ? 'Janela restaurada e visível novamente.'
           : 'O atalho foi reconhecido, mas não foi possível confirmar a restauração da janela.';
       } catch (error) {
@@ -250,15 +237,15 @@
         return;
       }
     }
-    await beginOnboardingPractice();
     await addFilter(target);
     const added = (config.filters || []).some((filter) => filter.value == target.value && filter.type == target.type);
     if (!added) {
-      await endOnboardingPractice();
+      window.api?.showOnboardingWindow?.();
       return;
     }
     onboardingMisses = 0;
     onboardingStep = 2;
+    await beginOnboardingPractice();
     if (window.api && window.api.trackEvent) {
       window.api.trackEvent('onboarding_target_selected', {});
     }
@@ -282,6 +269,7 @@
         onboardingWindowStatus = hidden
           ? 'Janela ocultada. Pressione o atalho global de restaurar para trazê-la de volta.'
           : 'Não foi possível ocultar a janela. Confira se ela continua aberta.';
+        window.api?.showOnboardingWindow?.();
         if (window.api && window.api.trackEvent) {
           window.api.trackEvent('onboarding_hide_key_learned', { key: hideShortcut });
         }
@@ -296,6 +284,7 @@
       onboardingStep = 4;
       const wasHidden = onboardingDemoHidden;
       await endOnboardingPractice();
+      window.api?.showOnboardingWindow?.();
       if (!wasHidden) onboardingWindowStatus = 'Atalho global de restauração reconhecido.';
       if (window.api && window.api.trackEvent) {
         window.api.trackEvent('onboarding_show_key_learned', { key: showShortcut });
@@ -360,7 +349,14 @@
 
       config.startup = !!result.isEnabled;
       onboardingStartupDone = !!result.isEnabled;
-      onboardingStartupMessage = t('STARTUP_SETUP_ENABLED') || 'Startup with Windows enabled.';
+      if (onboardingStartupDone) {
+        onboardingStartupMessage = t('STARTUP_SETUP_ENABLED') || 'Startup with Windows enabled.';
+        // Enabling startup is the primary action on the final step; complete the
+        // wizard only after Windows confirms the registration succeeded.
+        markFirstRunComplete();
+      } else {
+        onboardingStartupMessage = t('STARTUP_SETUP_FAILED') || 'Could not enable startup automatically.';
+      }
     } catch (error) {
       onboardingStartupMessage = t('STARTUP_SETUP_FAILED') || 'Could not enable startup automatically.';
       console.error('[App.svelte] Error enabling startup from onboarding:', error);
@@ -1399,13 +1395,6 @@
           isFirstRun = true;
         }
 
-        // Usuário antigo (config anterior ao wizard, ou que só tinha o flag no
-        // localStorage) continua sem ver o wizard. Reinstalação pela Store chega
-        // com firstRunResetAt preenchido pelo main e tem prioridade.
-        if (isFirstRun && !config.firstRunResetAt && config && Array.isArray(config.filters) && config.filters.length > 0) {
-          isFirstRun = false;
-        }
-
         // Obter o estado atual para inicializar a variável de estado
         const stateResponse = await window.api.getCurrentState();
         const state = (stateResponse && stateResponse.state) ? stateResponse.state : 'show';
@@ -1502,7 +1491,7 @@
             <h2>{t('WELCOME_TO_SNAPAWAY')}</h2>
             <p>{t('ONBOARDING_STEP_1')}</p>
             <p class="onboarding-step-copy">{t('ONBOARDING_STEP_2')}</p>
-            {#if onboardingWindowStatus}
+            {#if onboardingWindowStatus && onboardingWindowStatus !== 'Janela restaurada e visível novamente.'}
               <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
             {/if}
             {#if onboardingCandidates.length === 0}
@@ -1548,7 +1537,6 @@
             <button class="onboarding-skip" on:click={markFirstRunComplete}>{t('NOT_NOW') || 'Not now'}</button>
           {:else if onboardingStep === 2 || onboardingStep === 3}
             <h2>{onboardingStep === 2 ? t('ONBOARDING_STEP_3', [hideShortcut]) : t('ONBOARDING_STEP_4', [showShortcut])}</h2>
-            <p class="onboarding-step-copy onboarding-press-copy">{t('ONBOARDING_PRESS_KEY', [onboardingShortcut])}</p>
             <div class="onboarding-keyboard" aria-hidden="true">
               {#each onboardingKeyboard as row}
                 <div class="onboarding-keyboard-row">
@@ -1558,12 +1546,12 @@
                       class:is-target={key.target}
                       class:is-space={key.label === 'Space'}
                       class:is-wide={key.label.length > 3}
-                    >{key.label === 'Space' ? 'SPACE' : (key.target ? key.label : '')}</span>
+                    >{key.label === 'Space' ? '' : (key.target ? key.label : '')}</span>
                   {/each}
                 </div>
               {/each}
             </div>
-            {#if onboardingWindowStatus}
+            {#if onboardingWindowStatus && !(onboardingStep === 3 && onboardingWindowStatus.startsWith('Janela ocultada.'))}
               <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
             {/if}
             {#if onboardingMisses >= 3}
@@ -1571,21 +1559,16 @@
             {/if}
           {:else}
             <div class="onboarding-ready">
-              <i class="fas fa-check-circle" aria-hidden="true"></i>
               <h2>{t('ONBOARDING_READY') || 'All set!'}</h2>
             </div>
-            {#if onboardingWindowStatus}
-              <p class="onboarding-window-status" role="status" aria-live="polite">{onboardingWindowStatus}</p>
-            {/if}
-            <p class="onboarding-startup-copy">{t('ONBOARDING_STARTUP_HINT') || 'If you want, SnapAway can start with Windows.'}</p>
             {#if onboardingStartupMessage}
               <p class="onboarding-startup-status">{onboardingStartupMessage}</p>
             {/if}
             <div class="onboarding-actions">
-              <button class="onboarding-action onboarding-action-secondary" on:click={enableStartupFromOnboarding} disabled={onboardingStartupBusy || onboardingStartupDone}>
+              <button class="onboarding-action" on:click={enableStartupFromOnboarding} disabled={onboardingStartupBusy || onboardingStartupDone}>
                 {onboardingStartupBusy ? (t('LOADING') || 'Please wait...') : (t('ENABLE_STARTUP_WITH_WINDOWS') || 'Enable startup with Windows')}
               </button>
-              <button class="onboarding-action" on:click={markFirstRunComplete}>
+              <button class="onboarding-action onboarding-action-secondary" on:click={markFirstRunComplete}>
                 {t('ONBOARDING_FINISH') || 'Start using SnapAway'}
               </button>
             </div>

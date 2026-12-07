@@ -31,6 +31,7 @@ const EnumWindowsProc = koffi.proto('bool __stdcall EnumWindowsProc(HWND hwnd, L
 const functions = {
     FindWindowA: user32.func('HWND __stdcall FindWindowA(const char *lpClassName, const char *lpWindowName)'),
     ShowWindow: user32.func('bool __stdcall ShowWindow(HWND hWnd, int nCmdShow)'),
+    GetForegroundWindow: user32.func('HWND __stdcall GetForegroundWindow()'),
     SetForegroundWindow: user32.func('bool __stdcall SetForegroundWindow(HWND hWnd)'),
     GetWindowTextW: user32.func('int __stdcall GetWindowTextW(HWND hWnd, _Out_ char16_t *lpString, int nMaxCount)'),
     IsWindow: user32.func('bool __stdcall IsWindow(HWND hWnd)'),
@@ -81,14 +82,21 @@ function isWindowHidden(hwnd) {
     return !functions.IsWindowVisible(hwnd) || (functions.GetWindowLongPtrW(hwnd, WindowConstants.GWL_STYLE) & WindowConstants.WS_CHILD) !== 0;
 }
 
-function focusWindow(hwnd) {
+async function focusWindow(hwnd) {
     try {
         const pointer = toHwndPointer(hwnd);
-        if (!functions.IsWindow(pointer)) return false;
-        // Restore/unminimize the target; the main process returns SnapAway to
-        // the foreground afterward so the wizard stays available.
-        functions.ShowWindow(pointer, 9);
-        return !!functions.SetForegroundWindow(pointer);
+        if (!functions.IsWindow(pointer) || !functions.IsWindowVisible(pointer) || isZeroAreaWindow(hwnd)) return false;
+        if (functions.IsIconic(pointer)) {
+            functions.ShowWindow(pointer, WindowConstants.SW_RESTORE);
+        }
+        functions.SetForegroundWindow(pointer);
+        // Windows can complete activation on the target thread after the call returns.
+        for (let attempt = 0; attempt < 10; attempt++) {
+            const foreground = functions.GetForegroundWindow();
+            if (foreground && koffi.address(foreground) === pointer && !functions.IsIconic(pointer)) return true;
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        return false;
     } catch (error) {
         console.warn('[WINDOWS] Could not focus onboarding target:', error);
         return false;

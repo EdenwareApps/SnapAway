@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 #include <utility>
 
@@ -128,6 +129,115 @@ static std::vector<std::string> SplitComma(const std::string &s) {
     return out;
 }
 
+struct RecoveryIdentity { std::string hwnd; DWORD pid; DWORD tid; unsigned long token; };
+static std::vector<RecoveryIdentity> ParseRecoveryWindows(const std::string &payload) {
+    std::vector<RecoveryIdentity> out;
+    const std::string raw = GetArgValue(payload, "windows");
+    size_t pos = 0;
+    while ((pos = raw.find("\"hwnd\"", pos)) != std::string::npos) {
+        auto field = [&](const char *name) -> std::string {
+            const std::string key = std::string("\"") + name + "\"";
+            size_t k = raw.find(key, pos);
+            if (k == std::string::npos) return "";
+            size_t colon = raw.find(':', k + key.size());
+            if (colon == std::string::npos) return "";
+            size_t value = colon + 1;
+            while (value < raw.size() && isspace(static_cast<unsigned char>(raw[value]))) ++value;
+            if (value >= raw.size()) return "";
+            if (raw[value] == '"') {
+                size_t end = value + 1;
+                bool escaped = false;
+                for (; end < raw.size(); ++end) {
+                    if (escaped) { escaped = false; continue; }
+                    if (raw[end] == '\\') { escaped = true; continue; }
+                    if (raw[end] == '"') return raw.substr(value + 1, end - value - 1);
+                }
+                return "";
+            }
+            size_t end = value;
+            while (end < raw.size() && raw[end] != ',' && raw[end] != '}') ++end;
+            while (end > value && isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+            return raw.substr(value, end - value);
+        };
+        RecoveryIdentity item{};
+        item.hwnd = field("hwnd");
+        item.pid = (DWORD)strtoul(field("pid").c_str(), nullptr, 10);
+        item.tid = (DWORD)strtoul(field("tid").c_str(), nullptr, 10);
+        item.token = strtoul(field("token").c_str(), nullptr, 10);
+        if (!item.hwnd.empty() && item.pid && item.tid && item.token) out.push_back(item);
+        pos += 6;
+    }
+    return out;
+}
+
+static std::wstring RecoveryDirectory(const std::string &overridePath) {
+    if (!overridePath.empty()) {
+        std::wstring dir = Utf8ToUtf16(overridePath);
+        return dir;
+    }
+    wchar_t *local = nullptr;
+    size_t length = 0;
+    if (_wdupenv_s(&local, &length, L"LOCALAPPDATA") != 0 || !local) return L"";
+    std::wstring dir(local); free(local);
+    dir += L"\\SnapAway\\Data\\window-recovery";
+    return dir;
+}
+
+static bool AtomicWrite(const std::wstring &file, const std::string &json, DWORD *failureError = nullptr) {
+    std::wstring temp = file + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (failureError) *failureError = GetLastError();
+        return false;
+    }
+    DWORD written = 0;
+    bool ok = WriteFile(h, json.data(), (DWORD)json.size(), &written, nullptr) != FALSE;
+    DWORD writeError = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok && written != json.size()) { ok = false; writeError = ERROR_WRITE_FAULT; }
+    if (ok && !FlushFileBuffers(h)) { ok = false; writeError = GetLastError(); }
+    CloseHandle(h);
+    if (!ok) {
+        if (failureError) *failureError = writeError;
+        DeleteFileW(temp.c_str()); return false;
+    }
+    if (!MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (failureError) *failureError = GetLastError();
+        DeleteFileW(temp.c_str()); return false;
+    }
+    return true;
+}
+
+static bool WriteRecoveryRecord(const RecoveryIdentity &id, const std::wstring &dir, DWORD *failureError = nullptr) {
+    const size_t root = dir.find(L":\\");
+    if (root == std::wstring::npos) {
+        if (failureError) *failureError = ERROR_BAD_PATHNAME;
+        return false;
+    }
+    std::wstring current = dir.substr(0, root + 2);
+    size_t pos = root + 2;
+    while (pos <= dir.size()) {
+        size_t end = dir.find(L'\\', pos);
+        if (end == std::wstring::npos) end = dir.size();
+        if (end > pos) {
+            current += dir.substr(pos, end - pos);
+            if (!CreateDirectoryW(current.c_str(), nullptr)) {
+                DWORD error = GetLastError();
+                if (error != ERROR_ALREADY_EXISTS) {
+                    if (failureError) *failureError = error;
+                    return false;
+                }
+            }
+            current += L"\\";
+        }
+        if (end == dir.size()) break;
+        pos = end + 1;
+    }
+    wchar_t key[32]; swprintf_s(key, L"%016llX", _strtoui64(id.hwnd.c_str(), nullptr, 10));
+    const std::wstring path = dir + L"\\" + key + L".json";
+    const std::string body = "{\"pid\":" + std::to_string(id.pid) + ",\"tid\":" + std::to_string(id.tid) + ",\"token\":" + std::to_string(id.token) + "}";
+    return AtomicWrite(path, body, failureError);
+}
+
 // Resolve a lista de HWNDs a partir de `hwnd` (único) e/ou `hwnds` (lista
 // separada por vírgula, em decimal). Usado por hide-window/show-window para
 // processar várias janelas numa única invocação elevada (um só prompt de UAC).
@@ -149,6 +259,135 @@ static std::string resultFailedList(const std::string &code, const std::vector<s
     for (size_t i = 0; i < failed.size(); i++) {
         if (i) s << ",";
         s << "\"" << failed[i] << "\"";
+    }
+    s << "]}";
+    return s.str();
+}
+
+static std::string JsonEscape(const std::string &value) {
+    std::string out;
+    for (unsigned char c : value) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20) out += (char)c;
+    }
+    return out;
+}
+
+static std::string UserObjectName(HANDLE object) {
+    if (!object) return "unavailable";
+    DWORD bytes = 0;
+    GetUserObjectInformationW(object, UOI_NAME, nullptr, 0, &bytes);
+    if (!bytes) return "unavailable";
+    std::vector<wchar_t> buffer((bytes / sizeof(wchar_t)) + 1, L'\0');
+    if (!GetUserObjectInformationW(object, UOI_NAME, buffer.data(), bytes, &bytes)) return "unavailable";
+    return Utf16ToUtf8(buffer.data());
+}
+
+static std::string IntegrityLabel(HANDLE process) {
+    HANDLE token = nullptr;
+    if (!process || !OpenProcessToken(process, TOKEN_QUERY, &token)) return "unavailable";
+    DWORD bytes = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &bytes);
+    std::string label = "unavailable";
+    if (bytes) {
+        std::vector<unsigned char> buffer(bytes);
+        if (GetTokenInformation(token, TokenIntegrityLevel, buffer.data(), bytes, &bytes)) {
+            auto integrity = reinterpret_cast<TOKEN_MANDATORY_LABEL *>(buffer.data());
+            PSID sid = integrity->Label.Sid;
+            if (sid && IsValidSid(sid)) {
+                UCHAR count = *GetSidSubAuthorityCount(sid);
+                if (count) {
+                    DWORD rid = *GetSidSubAuthority(sid, count - 1);
+                    if (rid < SECURITY_MANDATORY_MEDIUM_RID) label = "low";
+                    else if (rid < SECURITY_MANDATORY_HIGH_RID) label = "medium";
+                    else if (rid < SECURITY_MANDATORY_SYSTEM_RID) label = "high";
+                    else label = "system";
+                }
+            }
+        }
+    }
+    CloseHandle(token);
+    return label;
+}
+
+static DWORD SessionId(DWORD pid) {
+    DWORD session = 0;
+    return pid && ProcessIdToSessionId(pid, &session) ? session : MAXDWORD;
+}
+
+static std::string CurrentElevationType() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return "unavailable";
+    TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+    DWORD bytes = 0;
+    const bool ok = GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &bytes) != FALSE;
+    CloseHandle(token);
+    if (!ok) return "unavailable";
+    if (type == TokenElevationTypeFull) return "full";
+    if (type == TokenElevationTypeLimited) return "limited";
+    return "default";
+}
+
+static std::string DiagnosticSecurityContext(DWORD targetPid, DWORD targetTid) {
+    DWORD helperSession = SessionId(GetCurrentProcessId());
+    DWORD targetSession = SessionId(targetPid);
+    HANDLE target = targetPid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid) : nullptr;
+    std::ostringstream s;
+    s << "{\"helperPid\":" << GetCurrentProcessId()
+      << ",\"helperSession\":" << helperSession
+      << ",\"helperIntegrity\":\"" << JsonEscape(IntegrityLabel(GetCurrentProcess()))
+      << "\",\"helperElevationType\":\"" << CurrentElevationType()
+      << "\",\"windowStation\":\"" << JsonEscape(UserObjectName(GetProcessWindowStation()))
+      << "\",\"helperDesktop\":\"" << JsonEscape(UserObjectName(GetThreadDesktop(GetCurrentThreadId())))
+      << "\",\"targetPid\":" << targetPid
+      << ",\"targetTid\":" << targetTid
+      << ",\"targetSession\":" << targetSession
+      << ",\"targetIntegrity\":\"" << JsonEscape(IntegrityLabel(target))
+      << "\",\"targetDesktop\":\"" << JsonEscape(UserObjectName(targetTid ? GetThreadDesktop(targetTid) : nullptr))
+      << "\",\"targetProcessOpen\":" << (target ? "true" : "false") << "}";
+    if (target) CloseHandle(target);
+    return s.str();
+}
+
+struct HideDiagnostic {
+    std::string hwnd;
+    std::string stage;
+    std::string detail;
+    DWORD pid = 0;
+    DWORD tid = 0;
+    DWORD expectedPid = 0;
+    DWORD expectedTid = 0;
+    DWORD session = 0;
+    BOOL visibleBefore = FALSE;
+    BOOL visibleAfter = FALSE;
+    DWORD win32Error = ERROR_SUCCESS;
+    std::string securityContext;
+};
+
+static std::string resultHideFailed(const std::vector<std::string> &failed, const std::vector<HideDiagnostic> &diagnostics) {
+    std::ostringstream s;
+    s << "{\"success\":false,\"code\":\"HIDE_FAILED\",\"failed\":[";
+    for (size_t i = 0; i < failed.size(); ++i) {
+        if (i) s << ",";
+        s << "\"" << JsonEscape(failed[i]) << "\"";
+    }
+    s << "],\"diagnostics\":[";
+    for (size_t i = 0; i < diagnostics.size(); ++i) {
+        const auto &d = diagnostics[i];
+        if (i) s << ",";
+        s << "{\"hwnd\":\"" << JsonEscape(d.hwnd)
+          << "\",\"stage\":\"" << JsonEscape(d.stage)
+          << "\",\"detail\":\"" << JsonEscape(d.detail)
+          << "\",\"pid\":" << d.pid << ",\"tid\":" << d.tid
+          << ",\"expectedPid\":" << d.expectedPid << ",\"expectedTid\":" << d.expectedTid
+          << ",\"session\":" << d.session << ",\"visibleBefore\":" << (d.visibleBefore ? "true" : "false")
+          << ",\"visibleAfter\":" << (d.visibleAfter ? "true" : "false")
+          << ",\"win32Error\":" << d.win32Error << ",\"securityContext\":"
+          << (d.securityContext.empty() ? "null" : d.securityContext) << "}";
     }
     s << "]}";
     return s.str();
@@ -246,17 +485,98 @@ static int DispatchAction(const std::string &jsonText, const std::wstring &resul
             WriteResult(targetFile, resultError("INVALID_ARGS", "hwnd ausente"));
             return 1;
         }
+        auto identities = ParseRecoveryWindows(jsonText);
         std::vector<std::string> failed;
+        std::vector<HideDiagnostic> diagnostics;
+        const std::wstring recoveryDir = RecoveryDirectory(GetArgValue(jsonText, "recoveryDirectory"));
         for (const auto &hs : hwnds) {
             HWND hwnd = (HWND)strtoull(hs.c_str(), nullptr, 10);
-            if (!hwnd || !IsWindow(hwnd)) { failed.push_back(hs); continue; }
-            ShowWindow(hwnd, SW_HIDE);
+            HideDiagnostic diagnostic{};
+            diagnostic.hwnd = hs;
+            diagnostic.visibleBefore = hwnd && IsWindow(hwnd) ? IsWindowVisible(hwnd) : FALSE;
+            if (!hwnd || !IsWindow(hwnd)) {
+                diagnostic.stage = "validate-hwnd";
+                diagnostic.detail = "invalid-or-destroyed-hwnd";
+                failed.push_back(hs); diagnostics.push_back(diagnostic); continue;
+            }
+            DWORD pid = 0;
+            DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+            diagnostic.pid = pid;
+            diagnostic.tid = tid;
+            diagnostic.session = SessionId(pid);
+            diagnostic.securityContext = DiagnosticSecurityContext(pid, tid);
+            if (!pid || !tid) {
+                diagnostic.stage = "get-window-owner";
+                diagnostic.detail = "owner-pid-or-tid-unavailable";
+                diagnostic.visibleAfter = IsWindowVisible(hwnd);
+                failed.push_back(hs); diagnostics.push_back(diagnostic); continue;
+            }
+            auto identity = std::find_if(identities.begin(), identities.end(), [&](const RecoveryIdentity &item) {
+                return item.hwnd == hs && item.pid == pid && item.tid == tid;
+            });
+            if (identity == identities.end()) {
+                auto byHwnd = std::find_if(identities.begin(), identities.end(), [&](const RecoveryIdentity &item) { return item.hwnd == hs; });
+                diagnostic.stage = byHwnd == identities.end() ? "validate-identity" : "identity-owner-mismatch";
+                diagnostic.detail = byHwnd == identities.end() ? "identity-missing-or-hwnd-encoding-mismatch" : "pid-or-tid-changed-since-prepare";
+                if (byHwnd != identities.end()) { diagnostic.expectedPid = byHwnd->pid; diagnostic.expectedTid = byHwnd->tid; }
+                diagnostic.visibleAfter = IsWindowVisible(hwnd);
+                failed.push_back(hs); diagnostics.push_back(diagnostic); continue;
+            }
+            diagnostic.expectedPid = identity->pid;
+            diagnostic.expectedTid = identity->tid;
+            if (recoveryDir.empty()) {
+                diagnostic.stage = "resolve-journal-directory";
+                diagnostic.detail = "empty-recovery-directory";
+                diagnostic.visibleAfter = IsWindowVisible(hwnd);
+                failed.push_back(hs); diagnostics.push_back(diagnostic); continue;
+            }
+            wchar_t key[32]; swprintf_s(key, L"%016llX", _strtoui64(hs.c_str(), nullptr, 10));
+            std::wstring journal = recoveryDir + L"\\" + key + L".json";
+            DWORD journalError = ERROR_SUCCESS;
+            if (!WriteRecoveryRecord(*identity, recoveryDir, &journalError)) {
+                diagnostic.stage = "persist-journal";
+                diagnostic.detail = "atomic-recovery-record-write-failed";
+                diagnostic.win32Error = journalError;
+                diagnostic.visibleAfter = IsWindowVisible(hwnd);
+                failed.push_back(hs); diagnostics.push_back(diagnostic); continue;
+            }
+            if (!SetPropW(hwnd, L"Edenware.SnapAway.HiddenWindow", (HANDLE)(ULONG_PTR)identity->token)) {
+                diagnostic.stage = "set-recovery-marker";
+                diagnostic.detail = "SetPropW-failed";
+                diagnostic.win32Error = GetLastError();
+                diagnostic.visibleAfter = IsWindowVisible(hwnd);
+                DeleteFileW(journal.c_str()); failed.push_back(hs); diagnostics.push_back(diagnostic); continue;
+            }
+            const BOOL priorVisible = ShowWindow(hwnd, SW_HIDE);
             // ShowWindow retorna a visibilidade ANTERIOR, não sucesso. Checamos
             // a visibilidade real após a chamada para detectar falha.
-            if (IsWindowVisible(hwnd)) failed.push_back(hs);
+            const ULONGLONG hideStarted = GetTickCount64();
+            while (IsWindow(hwnd) && IsWindowVisible(hwnd) && GetTickCount64() - hideStarted < 500) Sleep(10);
+            DWORD verifiedPid = 0;
+            DWORD verifiedTid = GetWindowThreadProcessId(hwnd, &verifiedPid);
+            diagnostic.pid = verifiedPid;
+            diagnostic.tid = verifiedTid;
+            diagnostic.visibleAfter = IsWindow(hwnd) ? IsWindowVisible(hwnd) : FALSE;
+            diagnostic.detail = std::string("ShowWindow.previousVisible=") + (priorVisible ? "true" : "false");
+            if (!IsWindow(hwnd) || verifiedPid != identity->pid || verifiedTid != identity->tid ||
+                (ULONG_PTR)GetPropW(hwnd, L"Edenware.SnapAway.HiddenWindow") != identity->token || diagnostic.visibleAfter) {
+                // Keep the durable intent if the hide partially succeeded; next
+                // launch can safely restore only if PID/TID/token still match.
+                if (IsWindow(hwnd) && diagnostic.visibleAfter && verifiedPid == identity->pid && verifiedTid == identity->tid &&
+                    (ULONG_PTR)GetPropW(hwnd, L"Edenware.SnapAway.HiddenWindow") == identity->token) {
+                    RemovePropW(hwnd, L"Edenware.SnapAway.HiddenWindow");
+                    DeleteFileW(journal.c_str());
+                }
+                diagnostic.stage = "verify-after-hide";
+                if (!IsWindow(hwnd)) diagnostic.detail += ";hwnd-destroyed";
+                else if (verifiedPid != identity->pid || verifiedTid != identity->tid) diagnostic.detail += ";owner-changed";
+                else if ((ULONG_PTR)GetPropW(hwnd, L"Edenware.SnapAway.HiddenWindow") != identity->token) diagnostic.detail += ";recovery-marker-mismatch";
+                else diagnostic.detail += ";still-visible-after-500ms";
+                failed.push_back(hs); diagnostics.push_back(diagnostic);
+            }
         }
         if (!failed.empty()) {
-            WriteResult(targetFile, resultFailedList("HIDE_FAILED", failed));
+            WriteResult(targetFile, resultHideFailed(failed, diagnostics));
             return 1;
         }
         WriteResult(targetFile, resultOk());
@@ -269,12 +589,27 @@ static int DispatchAction(const std::string &jsonText, const std::wstring &resul
             WriteResult(targetFile, resultError("INVALID_ARGS", "hwnd ausente"));
             return 1;
         }
+        const auto identities = ParseRecoveryWindows(jsonText);
         std::vector<std::string> failed;
         for (const auto &hs : hwnds) {
             HWND hwnd = (HWND)strtoull(hs.c_str(), nullptr, 10);
             if (!hwnd || !IsWindow(hwnd)) { failed.push_back(hs); continue; }
+            if (!identities.empty()) {
+                DWORD pid = 0;
+                DWORD tid = GetWindowThreadProcessId(hwnd, &pid);
+                auto identity = std::find_if(identities.begin(), identities.end(), [&](const RecoveryIdentity &item) {
+                    return item.hwnd == hs;
+                });
+                if (identity == identities.end() || pid != identity->pid || tid != identity->tid ||
+                    (ULONG_PTR)GetPropW(hwnd, L"Edenware.SnapAway.HiddenWindow") != identity->token) {
+                    failed.push_back(hs);
+                    continue;
+                }
+            }
             ShowWindow(hwnd, SW_SHOWNA);
-            if (!IsWindowVisible(hwnd)) failed.push_back(hs);
+            const ULONGLONG showStarted = GetTickCount64();
+            while (IsWindow(hwnd) && !IsWindowVisible(hwnd) && GetTickCount64() - showStarted < 500) Sleep(10);
+            if (!IsWindow(hwnd) || !IsWindowVisible(hwnd)) failed.push_back(hs);
         }
         if (!failed.empty()) {
             WriteResult(targetFile, resultFailedList("SHOW_FAILED", failed));

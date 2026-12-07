@@ -90,6 +90,7 @@ const AUXILIARY_OVERLAY_CLASSES = new Set([
 // (the "second empty window" bug seen with Spotify).
 const PROCESS_HELPER_CLASSES = new Set([
   'chrome_widgetwin_0',          // Chromium hidden/utility window (per process)
+  'oleddewndclass',              // OLE helper (title "DDE Server Window")
   'crashpad_sessionendwatcher',  // Crashpad session-end watcher (no UI at all)
   'gdi+ hook window class',      // gdiplus.dll message hook (1x1, title "GDI+ Window (x.exe)")
   'base_powermessagewindow'      // powrprof message window (0x0, no-activate)

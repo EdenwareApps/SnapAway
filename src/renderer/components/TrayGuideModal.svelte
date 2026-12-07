@@ -7,8 +7,9 @@
 
   export let lang = {};
 
-  function t(key, fallback) {
-    return (lang && lang[key]) || fallback || key;
+  function t(key, fallback, args = []) {
+    const value = (lang && lang[key]) || fallback || key;
+    return args.reduce((text, arg, index) => text.replace(`{${index}}`, arg), value);
   }
 
   function closeModal() {
@@ -25,16 +26,16 @@
     </div>
 
     <div class="modal-body">
-      <p class="intro">{t('TRAY_GUIDE_INTRO', 'SnapAway hides an app\u2019s windows, but some apps keep their own icon in the system tray. Windows does not allow one app to hide another app\u2019s tray icon, so here are the recommended ways.')}</p>
+      <p class="intro">{t('TRAY_GUIDE_INTRO', 'SnapAway hides an app\u2019s windows, but the app manages its own tray icon. You can move the icon to the hidden icons area or adjust its visibility in taskbar settings. Options vary by app and Windows version.')}</p>
 
       <section>
-        <h3><i class="fas fa-th" aria-hidden="true"></i>&nbsp; {t('TRAY_GUIDE_UNIVERSAL_TITLE', 'Universal: hide any app into the overflow area')}</h3>
+        <h3><i class="fas fa-th" aria-hidden="true"></i>&nbsp; {t('TRAY_GUIDE_UNIVERSAL_TITLE', 'Move an app icon to the hidden icons area')}</h3>
         <ol class="steps">
-          <li>{t('TRAY_GUIDE_UNIVERSAL_STEP1', 'Click the chevron (^) next to the clock to open the hidden-icons area.')}</li>
-          <li>{t('TRAY_GUIDE_UNIVERSAL_STEP2', 'Drag the app\u2019s icon from the taskbar into the overflow area \u2014 or')}</li>
-          <li>{t('TRAY_GUIDE_UNIVERSAL_STEP3', 'Right-click the taskbar \u2192 Taskbar settings \u2192 Taskbar corner overflow \u2192 turn the app OFF.')}</li>
+          <li>{t('TRAY_GUIDE_UNIVERSAL_STEP1', 'Click the ^ arrow next to the clock to open the hidden icons area.')}</li>
+          <li>{t('TRAY_GUIDE_UNIVERSAL_STEP2', 'Move the app\u2019s icon from the taskbar to the hidden icons area; on some Windows versions, you can drag it.')}</li>
+          <li>{t('TRAY_GUIDE_UNIVERSAL_STEP3', 'Open Taskbar settings and look for system tray icon options. If the app is listed, turn off its taskbar display.')}</li>
         </ol>
-        <p class="note">{t('TRAY_GUIDE_UNIVERSAL_NOTE', 'This works for any app, no matter what. The icon stops showing next to the clock and moves to the hidden overflow.')}</p>
+        <p class="note">{t('TRAY_GUIDE_UNIVERSAL_NOTE', 'This moves the icon away from the area next to the clock. The exact steps depend on your Windows version and the app.')}</p>
       </section>
 
       <section>
@@ -42,12 +43,12 @@
         <ul class="apps">
           <li><strong>Telegram Desktop</strong> — {t('TRAY_GUIDE_APPS_TELEGRAM', 'Settings \u2192 Advanced \u2192 untick \u201cKeep tray icon\u201d.')}</li>
         </ul>
-        <p class="note">{t('TRAY_GUIDE_APPS_NOTE', 'Apps without a native option (Discord, Slack, WhatsApp, etc.): use the universal method above.')}</p>
+        <p class="note">{t('TRAY_GUIDE_APPS_NOTE', 'If an app has its own setting for the tray icon, use that setting. Otherwise, try the Windows taskbar options above.')}</p>
       </section>
 
       <p class="snapaway-note">
         <i class="fas fa-info-circle" aria-hidden="true"></i>&nbsp;
-        {t('TRAY_GUIDE_SNAPAWAY_NOTE', 'SnapAway\u2019s own tray icon can be hidden automatically with the \u201cHide tray icon when hidden\u201d option (Pro).')}
+        {t('TRAY_GUIDE_SNAPAWAY_NOTE', 'SnapAway\u2019s own tray icon can be hidden automatically with the \u201c{0}\u201d option (Lifetime Unlock).', [lang.HIDE_TRAY_WHEN_HIDDEN || 'Hide tray icon when hidden'])}
       </p>
     </div>
 

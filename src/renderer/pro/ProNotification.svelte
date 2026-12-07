@@ -21,7 +21,7 @@
   $: notificationType = isAtLimit ? 'warning' : 'info';
   $: notificationMessage = isAtLimit 
     ? lang.FREE_APP_LIMIT.replace('{0}', freeAppLimit)
-    : `${lang.UPGRADE_PRO} - ${remainingApps} ${lang.APPS_REMAINING}`;
+    : `${lang.UPGRADE_PRO} - ${lang.APPS_REMAINING.replace('{0}', remainingApps)}`;
 </script>
 
 {#if showNotification && !isPro}
@@ -176,4 +176,4 @@
       flex-direction: column;
     }
   }
-</style> 
+</style>

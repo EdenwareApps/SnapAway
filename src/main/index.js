@@ -117,7 +117,7 @@ ipcMain.on('auth-check-response', (event, result) => {
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { execFile, spawn } = require('child_process');
+const { execFile, spawn, spawnSync } = require('child_process');
 const superagent = require('superagent');
 
 // Estado do addon nativo de StartupTask (WinRT). Declarado aqui, antes do primeiro
@@ -682,6 +682,19 @@ function resolveHelperPath() {
     return getHelperCandidates().find(p => fs.existsSync(p)) || null;
 }
 
+function logElevatedHelperIdentity(helperPath) {
+    if (!helperPath) return;
+    try {
+        const absolutePath = path.resolve(helperPath);
+        const binary = fs.readFileSync(absolutePath);
+        const sha256 = crypto.createHash('sha256').update(binary).digest('hex');
+        const version = app.getVersion ? app.getVersion() : manifest.version;
+        console.log(`[MAIN] Elevated helper identity appVersion=${version} path=${absolutePath} bytes=${binary.length} sha256=${sha256}`);
+    } catch (error) {
+        console.error('[MAIN] Could not inspect elevated helper:', path.resolve(helperPath), error && error.message ? error.message : error);
+    }
+}
+
 async function askForElevation(actionTitle, details) {
     const message = `${actionTitle} requer privilégios de administrador para o alvo selecionado.`;
     const detail = `${details}\n\nDeseja pedir elevação agora?`;
@@ -779,6 +792,7 @@ async function ensureElevatedHelperServer() {
 
     const helperPath = resolveHelperPath();
     if (!helperPath) return false;
+    logElevatedHelperIdentity(helperPath);
 
     elevatedHelperServer.starting = true;
     try {
@@ -882,6 +896,7 @@ async function runElevatedActionOneShot(action, params = {}) {
             message: 'SnapAwayHelper.exe não encontrado nesta instalação.'
         };
     }
+    logElevatedHelperIdentity(helperPath);
 
     // Normalize hwnd to decimal for the helper (only relevant for window actions).
     const safeParams = { ...params };
@@ -941,10 +956,40 @@ async function runElevatedActionOneShot(action, params = {}) {
 async function handleElevatedBatchHide(hwnds, trace = null) {
     if (!Array.isArray(hwnds) || hwnds.length === 0) return { succeeded: [], failed: [] };
     try {
-        const result = await runElevatedAction('hide-window', { hwnds: hwnds.join(',') });
-        const reported = splitElevatedWindowResult(hwnds, result, 'HIDE_FAILED', hwndToDecimalString);
+        // The helper owns the elevated HWND, so it must create the same durable
+        // recovery record before hiding it. Pass PID/TID/token identities and the
+        // app's actual journal directory; otherwise the helper can hide the
+        // window without leaving a marker the next SnapAway launch can validate.
+        const prepared = [];
+        const failed = [];
+        for (const hwnd of hwnds) {
+            const identity = system.prepareElevatedHide(hwnd);
+            if (identity) prepared.push({ sourceHwnd: hwnd, identity });
+            else {
+                failed.push(hwnd);
+                console.error('[MAIN] Elevated hide preparation failed:', JSON.stringify({
+                    hwnd,
+                    validWindow: system.isWindow ? system.isWindow(hwnd) : null,
+                    visible: typeof system.isWindowVisible === 'function' ? system.isWindowVisible(hwnd) : null,
+                    owner: typeof system.getWindowThreadProcessId === 'function' ? system.getWindowThreadProcessId(hwnd) : null
+                }));
+            }
+        }
+        if (prepared.length === 0) return { succeeded: [], failed };
+
+        const recoveryDirectory = path.join(config.paths.data, 'window-recovery');
+        const result = await runElevatedAction('hide-window', {
+            hwnds: prepared.map(item => item.identity.hwnd).join(','),
+            windows: JSON.stringify(prepared.map(item => item.identity)),
+            recoveryDirectory
+        });
+        if (!result || result.success !== true) {
+            console.error('[MAIN] Elevated helper hide response:', JSON.stringify(result));
+        }
+        const requested = prepared.map(item => item.sourceHwnd);
+        const reported = splitElevatedWindowResult(requested, result, 'HIDE_FAILED', hwndToDecimalString);
         const succeeded = [];
-        const failed = [...reported.failed];
+        failed.push(...reported.failed);
         for (const hwnd of reported.succeeded) {
             if (await system.markElevatedHidden(hwnd)) succeeded.push(hwnd);
             else failed.push(hwnd);
@@ -1002,6 +1047,7 @@ function getFloatingButtonMode() {
 // build/appx/extensions.xml.
 const APP_USER_MODEL_ID = 'Edenware.app.Snapcover';
 const AUTOSTART_ARG = '--autostart';
+const POST_INSTALL_ARG = '--snapaway-post-install';
 const AUTOSTART_ARGS = [AUTOSTART_ARG];
 
 async function setStartupWithElevation(enable) {
@@ -1015,6 +1061,38 @@ function getAutostartArgs(enable) {
         args: AUTOSTART_ARG,
         name: APP_USER_MODEL_ID
     };
+}
+
+function consumePostInstallLaunchMarker() {
+    if (process.platform !== 'win32') return false;
+    try {
+        const result = spawnSync('reg.exe', [
+            'query', 'HKCU\\Software\\Edenware\\SnapAway',
+            '/v', 'PostInstallLaunch'
+        ], { encoding: 'utf8', windowsHide: true });
+        if (result.status !== 0 || !/PostInstallLaunch\s+REG_SZ\s+1/i.test(result.stdout || '')) return false;
+        spawnSync('reg.exe', [
+            'delete', 'HKCU\\Software\\Edenware\\SnapAway',
+            '/v', 'PostInstallLaunch', '/f'
+        ], { encoding: 'utf8', windowsHide: true });
+        return true;
+    } catch (error) {
+        console.warn('[MAIN] Could not read post-install launch marker:', error && error.message ? error.message : error);
+        return false;
+    }
+}
+
+function consumePostInstallLaunchMarkerFromFile() {
+    if (!config.paths || !config.paths.data) return false;
+    const markerPath = path.join(config.paths.data, 'post-install-launch');
+    try {
+        if (!fs.existsSync(markerPath)) return false;
+        fs.unlinkSync(markerPath);
+        return true;
+    } catch (error) {
+        console.warn('[MAIN] Could not consume post-install launch marker:', error && error.message ? error.message : error);
+        return false;
+    }
 }
 
 function shouldShowFloatingButton() {
@@ -1052,6 +1130,7 @@ function canAutoFloatOnBlur() {
 }
 
 function scheduleAutoFloatBlur() {
+    if (onboardingActive) return;
     if (autoFloatBlurTimer) {
         clearTimeout(autoFloatBlurTimer);
     }
@@ -1426,6 +1505,9 @@ let previousWindowState = 'show';
 let uiModeBeforeHide = null;
 let autoFloatBlurTimer = null;
 let autoFloatPaused = false;
+// A inicialização automática não pode sobrepor o wizard pendente nem ativar o
+// floating-mode quando o usuário desabilitou o botão flutuante.
+let autoStartTrayLaunch = false;
 // O wizard de onboarding ocupa a janela inteira: se ela virar o botão flutuante
 // no meio de um passo, o usuário perde o wizard (ver 'set-onboarding-active').
 let onboardingActive = false;
@@ -1650,6 +1732,33 @@ process.on('SIGTERM', () => {
 });
 
 system.recoverHiddenWindows();
+app.whenReady().then(async () => {
+    const pending = typeof system.getPendingElevatedRecoveries === 'function'
+        ? system.getPendingElevatedRecoveries()
+        : [];
+    if (!pending.length) return;
+    console.log('[WINDOW RECOVERY] Retrying elevated startup recovery for', pending.length, 'validated window(s)');
+    const requested = pending.map(item => item.hwnd);
+    try {
+        const result = await runElevatedAction('show-window', {
+            hwnds: requested.join(','),
+            windows: JSON.stringify(pending)
+        });
+        const reported = splitElevatedWindowResult(requested, result, 'SHOW_FAILED', hwndToDecimalString);
+        for (const hwnd of reported.succeeded) {
+            if (!system.completeWindowRecovery(hwnd)) {
+                console.warn('[WINDOW RECOVERY] Elevated window shown but journal identity could not be cleared:', hwnd);
+            } else {
+                console.log('[WINDOW RECOVERY] Elevated startup window restored and journal cleared:', hwnd);
+            }
+        }
+        for (const hwnd of reported.failed) {
+            console.error('[WINDOW RECOVERY] Elevated startup restore failed; journal retained:', hwnd, JSON.stringify(result));
+        }
+    } catch (error) {
+        console.error('[WINDOW RECOVERY] Elevated startup recovery failed; journal retained:', error && error.message ? error.message : error);
+    }
+});
 
 app.on('second-instance', (event, commandLine, workingDirectory) => {
     console.log('[MAIN] Second instance detected - current state:', global.currentState, 'UI mode:', global.uiMode);
@@ -1660,6 +1769,37 @@ app.on('second-instance', (event, commandLine, workingDirectory) => {
     if (global.window && global.window.isDestroyed()) {
         console.warn('[MAIN] second-instance: main window destroyed, skipping UI actions');
         global.window = null;
+        return;
+    }
+
+    if (global.autoStartQuietLaunch) {
+        global.autoStartQuietLaunch = false;
+        if (window && !window.isDestroyed()) {
+            if (global.uiMode === 'float') toggleUIMode('main', 'second-instance');
+            if (window.isMinimized()) window.restore();
+            window.show();
+            window.focus();
+        }
+        return;
+    }
+
+    // Um segundo início explícito pelo atalho/menu Iniciar tira o app do tray.
+    if ((autoStartTrayLaunch || (config.firstRun === false && getFloatingButtonMode() === 'never'))
+        && window && !window.isDestroyed()) {
+        autoStartTrayLaunch = false;
+        global.autoStartQuietLaunch = false;
+        if (global.uiMode === 'float') toggleUIMode('main', 'second-instance');
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.focus();
+        return;
+    }
+
+    if (config.firstRun !== false && window && !window.isDestroyed()) {
+        // Uma segunda abertura manual deve sempre trazer o wizard pendente.
+        if (window.isMinimized()) window.restore();
+        window.show();
+        window.focus();
         return;
     }
 
@@ -1851,6 +1991,11 @@ function createTray() {
 
     const click = () => {
         console.log('[MAIN] Tray icon clicked - current state:', global.currentState, 'UI mode:', global.uiMode);
+
+        // Clique explícito no tray sempre abre a interface, inclusive após
+        // autostart com floating-mode desativado.
+        autoStartTrayLaunch = false;
+        global.autoStartQuietLaunch = false;
 
         if (global.currentState === 'show') {
             // In show-state: display main-mode
@@ -2580,7 +2725,7 @@ function createWindow() {
         minHeight: 20,
         x: mainWindowPosition.x,
         y: mainWindowPosition.y,
-        show: global.currentState !== 'hide',
+        show: global.currentState !== 'hide' && !global.autoStartQuietLaunch,
         titleBarStyle: 'hidden',
         transparent: true,
         backgroundColor: '#01000000',
@@ -2650,6 +2795,22 @@ function createWindow() {
             // Persist the current hide/show state so startup reflects actual last state
             config.lastState = global.currentState;
 
+            if (config.firstRun !== false) {
+                console.log('[MAIN] Window close ignored while onboarding is incomplete');
+                if (window && !window.isDestroyed()) {
+                    if (window.isMinimized()) window.restore();
+                    if (!window.isVisible()) window.show();
+                    window.focus();
+                }
+                return;
+            }
+
+            if (autoStartTrayLaunch || (getFloatingButtonMode() === 'never' && config.filters && config.filters.length > 0)) {
+                console.log('[MAIN] Closing main window to tray because floating mode is disabled');
+                window.hide();
+                return;
+            }
+
             // Sem nenhuma janela configurada o botão flutuante não é criado, então
             // fechar a janela deixaria o SnapAway inacessível. Mantém aberto e
             // explica em vez de sumir (auto-hide) sem ter o que ocultar.
@@ -2687,6 +2848,7 @@ function createWindow() {
     // Controla a visibilidade do floating button baseado no estado da janela principal
     // Listener para quando a janela é minimizada no modo principal
     window.on('blur', () => {
+        if (onboardingActive) return;
         console.log('[MAIN] Window lost focus, scheduling auto-float in 5 seconds');
         scheduleAutoFloatBlur();
     });
@@ -2713,7 +2875,18 @@ function createWindow() {
         console.log('  - isMinimized():', window.isMinimized());
         console.log('  - isVisible():', window.isVisible());
 
-        if (!config.filters || config.filters.length === 0) {
+        if (config.firstRun !== false) {
+            console.log('[MAIN] Window minimized during incomplete onboarding; keeping main window visible');
+            if (window && !window.isDestroyed()) {
+                window.restore();
+                window.show();
+                window.focus();
+            }
+        } else if (getFloatingButtonMode() === 'never' && config.filters && config.filters.length > 0) {
+            console.log('[MAIN] Floating mode disabled; keeping minimized app available in tray');
+            if (config.filters && config.filters.length > 0) window.hide();
+            else if (window.isMinimized()) window.restore();
+        } else if (!config.filters || config.filters.length === 0) {
             // Sem janelas configuradas não existe botão flutuante para reabrir a
             // janela depois: minimizar deve continuar apenas minimizado.
             console.log('[MAIN] Window minimized but no windows configured yet: staying minimized (no auto-hide)');
@@ -2938,7 +3111,12 @@ function createWindow() {
     system.cleanupOrphanedHiddenWindows();
 
     // Definir modo UI baseado no estado restaurado
-    if (global.currentState === 'hide') {
+    if (autoStartTrayLaunch) {
+        // Mantenha o estado das janelas protegidas e deixe apenas o SnapAway
+        // invisível no tray, com atalhos globais ativos.
+        global.uiMode = 'main';
+        console.log('[MAIN] Setting tray-only UI mode for autostart');
+    } else if (global.currentState === 'hide') {
         global.uiMode = 'float';
         console.log('[MAIN] Setting UI mode to float based on restored state');
     } else {
@@ -2995,7 +3173,10 @@ function createWindow() {
     }
 
     window.once('ready-to-show', () => {
-        if (global.currentState !== 'hide') {
+        if (autoStartTrayLaunch || (config.firstRun === false && getFloatingButtonMode() === 'never')) {
+            console.log('[MAIN] Autostart tray-only launch; keeping main window hidden');
+            window.hide();
+        } else if (global.currentState !== 'hide' && (!global.autoStartQuietLaunch || global.uiMode === 'float')) {
             console.log('[MAIN] Window ready to show, showing window');
             window.show();
         } else {
@@ -3017,9 +3198,9 @@ function createWindow() {
     // Aplicar o estado restaurado na inicialização
     console.log('[MAIN] Applying restored state on startup:', global.currentState);
 
-    if (global.currentState === 'hide') {
+    if (global.currentState === 'hide' && !autoStartTrayLaunch && !(config.firstRun === false && getFloatingButtonMode() === 'never')) {
         // Se o estado era 'hide', aplicar imediatamente
-        system.hideWindows().then(() => {
+        if (!autoStartTrayLaunch) system.hideWindows().then(() => {
             console.log('[MAIN] Hidden windows restored on startup');
             // Update notification badge after restoring hidden windows
             updateNotificationBadge();
@@ -3064,9 +3245,10 @@ function createWindow() {
         window.webContents.send('state-changed', global.currentState);
     }
 
-    // Always show the window on startup, regardless of password or hidden windows
-    // The password will be validated when user tries to show windows
-    window.show();
+    // Manual launches show the main window. Login launches stay hidden until the
+    // floating control is configured, preventing a flash of the full UI.
+    if (!global.autoStartQuietLaunch || global.uiMode === 'float') window.show();
+    else if (autoStartTrayLaunch || (config.firstRun === false && getFloatingButtonMode() === 'never')) window.hide();
 
     // Ensure window is not maximized on startup
     if (window.isMaximized()) {
@@ -3327,6 +3509,22 @@ function dispatchHideShowShortcut(state) {
     shortcutAction(state, 'shortcut');
 }
 
+function keepMainWindowOutOfTrayMode() {
+    if (!window || window.isDestroyed() || config.firstRun !== false) return;
+    if (getFloatingButtonMode() === 'never' && (config.filters || []).length > 0) {
+        if (global.uiMode === 'float') {
+            global.uiMode = 'main';
+            window.setAlwaysOnTop(false);
+            window.setSkipTaskbar(false);
+            window.setResizable(true);
+            window.webContents?.send('toggle-titlebar', true);
+        }
+        window.hide();
+    } else if (global.uiMode === 'float' && !window.isVisible()) {
+        window.show();
+    }
+}
+
 function registerHideShowShortcuts() {
     try { globalShortcut.unregisterAll(); } catch (e) { }
     try {
@@ -3417,8 +3615,9 @@ ipcMain.on('set-onboarding-active', (event, active) => {
         console.log('[MAIN] Auto-float paused (onboarding open)');
         return;
     }
+    // Keep the configuration window open after onboarding. The next blur
+    // can schedule auto-float as usual.
     console.log('[MAIN] Auto-float resumed (onboarding closed)');
-    refreshAutoFloatBlurTimer('onboarding-closed');
 });
 
 ipcMain.on('window-mousemove', () => {
@@ -3611,6 +3810,7 @@ const toggleShowHide = (state, source = '', force = false) => {
             logTransitionTrace(hideTrace);
             captureHideCompleted(source);
             updateNotificationBadge();
+            keepMainWindowOutOfTrayMode();
         }).catch(error => {
             console.error('[MAIN] Error hiding windows on hide-state:', error);
         });
@@ -3632,6 +3832,7 @@ const toggleShowHide = (state, source = '', force = false) => {
 
             updateNotificationBadge();
             notifyStateChanged();
+            keepMainWindowOutOfTrayMode();
 
             // Janelas elevadas não puderam ser restauradas por este processo —
             // tentamos via helper elevado (fix 1.1.2).
@@ -3705,6 +3906,13 @@ const toggleUIMode = (mode, source = '') => {
         (mode === 'float' && (source === 'auth-success' || source === 'floating-button-restore' || source.startsWith('auth') || source === 'force-float-mode'))
     );
 
+    // Setup pendente sempre mantém a interface principal visível, mesmo que haja
+    // filtros antigos/configurados ou um estado restaurado de ocultação.
+    if (mode === 'float' && config.firstRun !== false) {
+        console.log('[MAIN] toggleUIMode: onboarding incomplete, keeping main mode (source: ' + source + ')');
+        return;
+    }
+
     // Sem nenhuma janela-alvo configurada não há nada para ocultar: manter a janela
     // do SnapAway no modo principal em vez de encolhê-la para o botão flutuante.
     // Isso fecha todas as entradas de auto-hide (autostart, minimizar, fechar,
@@ -3713,6 +3921,18 @@ const toggleUIMode = (mode, source = '') => {
     if (mode === 'float' && global.currentState !== 'hide'
         && (!config.filters || config.filters.length === 0)) {
         console.log('[MAIN] toggleUIMode: no windows configured, keeping main mode (source: ' + source + ')');
+        return;
+    }
+
+    if (mode === 'float' && getFloatingButtonMode() === 'never'
+        && global.currentState !== 'hide') {
+        console.log('[MAIN] toggleUIMode: floating mode disabled; keeping window in tray mode (source: ' + source + ')');
+        if (window && !window.isDestroyed()) window.hide();
+        return;
+    }
+
+    if (mode === 'float' && getFloatingButtonMode() === 'never') {
+        console.log('[MAIN] toggleUIMode: floating mode disabled, keeping app out of floating mode (source: ' + source + ')');
         return;
     }
 
@@ -3988,16 +4208,22 @@ ipcMain.handle('icon-failure', (event, process, src) => system.iconFailure(proce
 ipcMain.handle('hash-pin', (event, pin) => hashPin(pin));
 ipcMain.handle('get-language', () => lang.toObject());
 ipcMain.handle('get-languages', () => lang.availableLanguages());
-ipcMain.handle('focus-window', (event, hwnd) => {
-    const focused = system.focusWindow ? system.focusWindow(hwnd) : true;
-    // Restore/raise the selected app first, then return SnapAway to the front.
-    // The target stays visible directly behind the wizard, and the renderer
-    // keeps keyboard focus for the guided shortcut practice.
-    if (focused && global.window && !global.window.isDestroyed()) {
-        global.window.show();
-        global.window.focus();
-    }
-    return focused;
+function showOnboardingWindow(sender) {
+    const wizard = global.window;
+    if (!onboardingActive || !wizard || wizard.isDestroyed() || sender !== wizard.webContents) return;
+    wizard.show();
+    wizard.moveTop();
+    wizard.focus();
+}
+
+ipcMain.handle('focus-window', async ({ sender }, hwnd) => {
+    const activated = await xsystem.focusWindow(hwnd);
+    // Once Windows has raised the target, raise only the wizard above it.
+    if (activated) showOnboardingWindow(sender);
+    return activated;
+});
+ipcMain.on('show-onboarding-window', ({ sender }) => {
+    showOnboardingWindow(sender);
 });
 ipcMain.handle('get-processes', async (event, includeHidden = false) => {
     // By default, use config.hideSystemWindows; allow callers to override when needed
@@ -5560,7 +5786,61 @@ app.whenReady().then(async () => {
         console.warn('[MAIN] Failed to initialize custom titlebar:', error && error.stack ? error.stack : error);
     }
 
+    // --autostart marks NSIS login launches. Store startup tasks omit arguments,
+    // so the persisted startup preference identifies their sign-in launch.
+    const isAutoStartLaunch = process.argv.includes(AUTOSTART_ARG)
+        || process.argv.includes(POST_INSTALL_ARG)
+        || consumePostInstallLaunchMarkerFromFile()
+        || consumePostInstallLaunchMarker()
+        || (getStoreInstallContext().isStoreInstall && !!config.startup);
+    const onboardingPending = config.firstRun !== false;
+    const hasConfiguredWindows = config?.filters?.length > 0;
+    if (isAutoStartLaunch) {
+        global.currentState = 'show';
+        config.lastState = 'show';
+    }
+    const shouldEnterFloatingMode = !onboardingPending && hasConfiguredWindows && getFloatingButtonMode() !== 'never';
+    const autoStartShouldFloat = isAutoStartLaunch && shouldEnterFloatingMode;
+    autoStartTrayLaunch = isAutoStartLaunch && !onboardingPending && hasConfiguredWindows && !autoStartShouldFloat;
+    if (isAutoStartLaunch && onboardingPending) {
+        // Wizard pendente sempre abre a janela principal, independentemente de
+        // filtros existentes ou da preferência de floating-mode.
+        global.currentState = 'show';
+        config.lastState = 'show';
+        global.uiMode = 'main';
+        global.autoStartQuietLaunch = false;
+        console.log('[MAIN] Autostart with incomplete onboarding; showing main window');
+    } else if (isAutoStartLaunch && !onboardingPending && !hasConfiguredWindows) {
+        // Sem alvos configurados, mantenha a interface principal acessível para
+        // que o usuário possa concluir o setup e escolher uma janela.
+        autoStartTrayLaunch = false;
+        global.currentState = 'show';
+        config.lastState = 'show';
+        global.uiMode = 'main';
+        global.autoStartQuietLaunch = false;
+        console.log('[MAIN] Autostart without configured windows; showing main window');
+    } else if (autoStartTrayLaunch) {
+        global.currentState = 'show';
+        config.lastState = 'show';
+        global.uiMode = 'main';
+        global.autoStartQuietLaunch = true;
+        console.log('[MAIN] Autostart will launch directly to tray');
+    } else if (isAutoStartLaunch && shouldEnterFloatingMode) {
+        global.currentState = 'show';
+        config.lastState = 'show';
+        global.uiMode = 'float';
+        global.autoStartQuietLaunch = false;
+        console.log('[MAIN] Autostart will open in floating mode');
+    } else if (!isAutoStartLaunch && !onboardingPending && !hasConfiguredWindows) {
+    // Uma instalação existente sem alvos deve sempre abrir para que o usuário
+    // possa escolher uma janela.
+        global.currentState = 'show';
+        config.lastState = 'show';
+        global.uiMode = 'main';
+    }
+
     // Create the main window immediately so UI can start loading.
+    if (autoStartShouldFloat) global.uiMode = 'float';
     createWindow();
     startTitlebarOverlay();
     captureMemorySnapshot('boot');
@@ -5672,13 +5952,6 @@ app.whenReady().then(async () => {
     // config.language is always set by detectAndSetLanguage(); apply it to the lang module.
     await lang.setUserLanguage(config.language);
 
-    // --autostart is the only reliable marker: the login item writes
-    // "<exe>" --autostart into the Run key, and no other launch path passes it.
-    // wasOpenedAtLogin is only filled on macOS, and a packaged build cannot pass
-    // arguments through a startup task, so nothing distinguishes a launch from the
-    // Store build's sign-in start from a manual one.
-    const isAutoStartLaunch = process.argv.includes(AUTOSTART_ARG);
-
     const shouldRunIapDevTest = process.env.IAP_DEV_TEST === '1' || process.argv.includes('--iap-test');
     if (shouldRunIapDevTest) {
         await runIapDevStartupTest();
@@ -5688,7 +5961,7 @@ app.whenReady().then(async () => {
     createWindow();
 
     // Autostart behavior: if launched via startup and there are filters, switch to float mode.
-    if (isAutoStartLaunch && config?.filters?.length > 0) {
+    if (autoStartShouldFloat) {
         console.log('[MAIN] Autostart with filters detected, switching to float mode');
         if (global.uiMode !== 'float') {
             toggleUIMode('float', 'autostart');
@@ -5891,7 +6164,7 @@ app.whenReady().then(async () => {
     ipcMain.on('floating-button-clicked', () => {
         console.log('[MAIN] Floating button clicked - current state:', global.currentState);
 
-        if (global.currentState === 'hide') {
+    if (global.currentState === 'hide' && !autoStartTrayLaunch && !(config.firstRun === false && getFloatingButtonMode() === 'never')) {
             // Estamos no hide-state, queremos ir para show-state
             console.log('[MAIN] Currently in hide-state, attempting to show');
 
@@ -5961,7 +6234,7 @@ app.whenReady().then(async () => {
         console.log('[MAIN] Current state:', global.currentState);
 
         // Check if we're in hide-state and need authentication
-        if (global.currentState === 'hide') {
+    if (global.currentState === 'hide' && !(config.firstRun === false && getFloatingButtonMode() === 'never')) {
             if (config.password) {
                 // Password is set - show auth prompt first
                 console.log('[MAIN] In hide-state with password, showing auth prompt');

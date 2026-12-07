@@ -7,11 +7,19 @@ const { app, BrowserWindow } = require('electron');
 const koffi = require('koffi');
 const { splitElevatedWindowResult } = require('../src/main/elevated-window-result');
 
+const parentData = path.join(os.tmpdir(), 'snapaway-recovery-parent-data');
+const parentConfig = path.join(os.tmpdir(), 'snapaway-recovery-parent-config');
+process.env.LOCALAPPDATA = parentData;
+process.env.APPDATA = parentConfig;
+
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'snapaway-recovery-'));
+process.env.LOCALAPPDATA = temp;
+process.env.APPDATA = temp;
 const recovery = require.resolve('../src/system/window-recovery');
 const user32 = koffi.load('user32.dll');
 const isVisible = user32.func('int __stdcall IsWindowVisible(uintptr_t)');
 const hide = user32.func('int __stdcall ShowWindow(uintptr_t, int)');
+const ownerOf = user32.func('uint32_t __stdcall GetWindowThreadProcessId(uintptr_t, _Out_ uint32_t *)');
 
 function finish(code) {
     if (path.dirname(path.resolve(temp)) === path.resolve(os.tmpdir())) {
@@ -37,10 +45,10 @@ function runWorker(code, expectedExit) {
     });
 }
 
-function runHelper(action, hwnds) {
+function runHelper(action, hwnds, identities = []) {
     const executable = path.resolve(__dirname, '../src/helper/SnapAwayHelper.exe');
     const resultFile = path.join(temp, action + '.json');
-    const payload = Buffer.from(JSON.stringify({ action, hwnds: hwnds.join(',') })).toString('base64');
+    const payload = Buffer.from(JSON.stringify({ action, hwnds: hwnds.join(','), windows: JSON.stringify(identities), recoveryDirectory: path.join(temp, 'SnapAway', 'Data', 'window-recovery') })).toString('base64');
     return new Promise((resolve, reject) => {
         const child = spawn(executable, ['--payloadBase64', payload, '--resultFile', resultFile], { windowsHide: true });
         const timer = setTimeout(() => child.kill(), 10000);
@@ -69,6 +77,7 @@ app.whenReady().then(async () => {
     const otherKey = otherHandle.toString(16).padStart(16, '0').toUpperCase();
     const directory = path.join(temp, 'SnapAway', 'Data', 'window-recovery');
     await waitFor(() => isVisible(handle) && isVisible(otherHandle));
+    process.env.LOCALAPPDATA = temp;
     hide(otherHandle, 0);
     await runWorker(`
         const assert = require('node:assert/strict');
@@ -80,7 +89,7 @@ app.whenReady().then(async () => {
     `, 71);
     await waitFor(() => !isVisible(handle));
     fs.copyFileSync(path.join(directory, key + '.json'), path.join(directory, otherKey + '.json'));
-    await runWorker(`require(${JSON.stringify(recovery)}).recover(); setTimeout(() => {}, 1250);`, 0);
+    await runWorker(`if (require(${JSON.stringify(recovery)}).recover() !== 1) process.exit(72); setTimeout(() => {}, 1250);`, 0);
     assert.ok(isVisible(handle), 'recorded window was restored');
     assert.ok(!isVisible(otherHandle), 'a reused handle is not restored without the marker');
     assert.deepEqual(fs.readdirSync(directory), []);
@@ -92,7 +101,17 @@ app.whenReady().then(async () => {
         ['hide-window', 'HIDE_FAILED', false],
         ['show-window', 'SHOW_FAILED', true]
     ]) {
-        const result = await runHelper(action, requested.map(decimal));
+        const pidOut = [0];
+        const tid = ownerOf(handle, pidOut);
+        const recoveryIdentity = [{ hwnd: decimal(key), pid: pidOut[0], tid, token: 918273 }];
+        const result = await runHelper(action, requested.map(decimal), action === 'hide-window' ? recoveryIdentity : []);
+        if (action === 'hide-window') {
+            assert.equal(result.code, failure);
+            assert.deepEqual(result.failed, [decimal(requested[1])], 'only the invalid HWND is reported as failed');
+            assert.ok(fs.existsSync(path.join(directory, key + '.json')), 'successful hide persists its recovery journal');
+            assert.equal(Boolean(isVisible(handle)), false, 'valid window is hidden even when another HWND in the batch fails');
+            continue;
+        }
         assert.equal(result.code, failure);
         assert.deepEqual(splitElevatedWindowResult(requested, result, failure, decimal),
             { succeeded: [key], failed: [requested[1]] });

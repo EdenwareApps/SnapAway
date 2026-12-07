@@ -13,6 +13,7 @@ const visible = user32.func('int __stdcall IsWindowVisible(uintptr_t)');
 const showAsync = user32.func('int __stdcall ShowWindowAsync(uintptr_t, int)');
 const property = 'Edenware.SnapAway.HiddenWindow';
 const directory = path.join(config.paths.data, 'window-recovery');
+let pendingElevatedRecoveries = [];
 
 function keyFor(hwnd) {
     if (typeof hwnd !== 'string' || !/^(?:0x)?[0-9a-f]{1,16}$/i.test(hwnd)) return null;
@@ -33,6 +34,11 @@ function sameWindow(handle, entry) {
 
 function recordPath(key) {
     return path.join(directory, key + '.json');
+}
+
+function hasRecord(hwnd) {
+    const key = keyFor(hwnd);
+    return !!key && fs.existsSync(recordPath(key));
 }
 
 function discard(file) {
@@ -72,6 +78,15 @@ function remember(hwnd) {
     }
 }
 
+function prepareElevated(hwnd) {
+    const key = keyFor(hwnd);
+    if (!key) return null;
+    const handle = BigInt('0x' + key);
+    const { pid, tid } = owner(handle);
+    if (!pid || !tid || !visible(handle)) return null;
+    return { hwnd: BigInt('0x' + key).toString(10), pid, tid, token: randomInt(1, 0x7fffffff) };
+}
+
 function forgetIfVisible(hwnd) {
     const key = keyFor(hwnd);
     if (!key) return false;
@@ -91,12 +106,14 @@ function forgetIfVisible(hwnd) {
 }
 
 function recover() {
+    pendingElevatedRecoveries = [];
     let files;
     try { files = fs.readdirSync(directory); } catch (error) {
         if (error.code !== 'ENOENT') console.warn('[WINDOW RECOVERY] Could not read journal:', error.code);
-        return;
+        return 0;
     }
     const handled = new Set();
+    let restoreRequests = 0;
     for (const name of files) {
         if (/^[0-9a-f-]{36}\.tmp$/i.test(name)) {
             try { discard(path.join(directory, name)); } catch (_) {}
@@ -111,12 +128,30 @@ function recover() {
                 forgetIfVisible(key);
                 handled.add(key);
             } else if (showAsync(handle, 8)) {
+                restoreRequests += 1;
                 const timer = setTimeout(() => {
                     if (forgetIfVisible(key) && Array.isArray(config.hiddenWindows)) {
                         config.hiddenWindows = config.hiddenWindows.filter(hwnd => keyFor(hwnd) !== key);
+                    } else if (sameWindow(handle, entry) && !visible(handle)) {
+                        pendingElevatedRecoveries.push({
+                            hwnd: BigInt('0x' + key).toString(10),
+                            pid: entry.pid,
+                            tid: entry.tid,
+                            token: entry.token
+                        });
                     }
                 }, 1000);
                 timer.unref();
+            } else {
+                // A lower-integrity SnapAway process cannot always show a window
+                // owned by an elevated process. Keep the durable record and let
+                // the main process retry through the elevated helper.
+                pendingElevatedRecoveries.push({
+                    hwnd: BigInt('0x' + key).toString(10),
+                    pid: entry.pid,
+                    tid: entry.tid,
+                    token: entry.token
+                });
             }
         } catch (error) {
             console.warn('[WINDOW RECOVERY] Could not recover record:', error.code);
@@ -125,6 +160,11 @@ function recover() {
     if (handled.size && Array.isArray(config.hiddenWindows)) {
         config.hiddenWindows = config.hiddenWindows.filter(hwnd => !handled.has(keyFor(hwnd)));
     }
+    return restoreRequests;
 }
 
-module.exports = { remember, forgetIfVisible, recover };
+function getPendingElevatedRecoveries() {
+    return pendingElevatedRecoveries.map(item => ({ ...item }));
+}
+
+module.exports = { remember, prepareElevated, hasRecord, forgetIfVisible, recover, getPendingElevatedRecoveries };

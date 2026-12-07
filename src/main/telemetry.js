@@ -112,6 +112,7 @@ function writePersistentTelemetryLog(eventName, details = null) {
 }
 
 function isSentryEnabled() {
+  if (process.env.SNAPAWAY_DISABLE_TELEMETRY === '1') return false;
   return !!(process.env.SENTRY_DSN || DEFAULT_SENTRY_DSN);
 }
 
@@ -186,7 +187,7 @@ const SENTRY_ISSUE_EVENTS = new Set([
 
 function initMainTelemetry(app, options = {}) {
   telemetryApp = app;
-  const dsn = process.env.SENTRY_DSN || DEFAULT_SENTRY_DSN;
+  const dsn = process.env.SNAPAWAY_DISABLE_TELEMETRY === '1' ? '' : (process.env.SENTRY_DSN || DEFAULT_SENTRY_DSN);
   const environment = getTelemetryEnvironment();
   const release = process.env.SENTRY_RELEASE || getRelease(app);
 

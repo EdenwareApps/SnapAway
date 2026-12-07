@@ -737,6 +737,7 @@ async function list(serializable = false, skipHiddenWindows = false) {
 				title,
 				className,
 				executable,
+				isVisible: processManager.isWindowVisible(hwndStr),
 				// Authoritative count of valid top-level windows for this
 				// executable, used by the renderer matcher for HWND recovery.
 				windowCount: windowCounts.get(String(executable).toLowerCase()) || 1,
@@ -1220,6 +1221,12 @@ async function markElevatedHidden(hwndStr) {
 			console.warn(`[SYSTEM] markElevatedHidden: invalid HWND ${hwndStr}`);
 			return false;
 		}
+		// The elevated helper owns the actual HWND and writes the recovery journal
+		// before hiding it. Refuse bookkeeping if that durable marker is missing.
+		if (!windowRecovery.hasRecord(hwndStr)) {
+			console.error(`[SYSTEM] markElevatedHidden: helper did not persist recovery marker for ${hwndStr}`);
+			return false;
+		}
 		if (!config.hiddenWindows.includes(hwndStr)) {
 			config.hiddenWindows = [...config.hiddenWindows, hwndStr];
 		}
@@ -1237,9 +1244,29 @@ async function markElevatedHidden(hwndStr) {
 	}
 }
 
+function prepareElevatedHide(hwndStr) {
+	return windowRecovery.prepareElevated(hwndStr);
+}
+function hasRecoveryRecord(hwndStr) {
+	return windowRecovery.hasRecord(hwndStr);
+}
+
 function needsElevatedWindowRestore(hwndStr) {
 	return Array.isArray(config.hiddenWindows) && config.hiddenWindows.includes(hwndStr) &&
 		isRestorableWindow(hwndStr) && !processManager.isWindowVisible(hwndStr);
+}
+
+function recoveryWindowKey(hwnd) {
+	const value = String(hwnd || '').trim();
+	if (!value) return null;
+	try {
+		const handle = /^\d+$/.test(value)
+			? BigInt(value)
+			: BigInt(/^0x/i.test(value) ? value : `0x${value}`);
+		return handle ? handle.toString(16).padStart(16, '0').toUpperCase() : null;
+	} catch (_) {
+		return null;
+	}
 }
 
 async function showSpecificWindow(hwndStr) {
@@ -1499,6 +1526,16 @@ module.exports = {
 	hasActiveAudioSession,
 	cleanupOrphanedHiddenWindows,
 	recoverHiddenWindows: windowRecovery.recover,
+	getPendingElevatedRecoveries: windowRecovery.getPendingElevatedRecoveries,
+	completeWindowRecovery(hwndStr) {
+		const key = recoveryWindowKey(hwndStr);
+		if (!key) return false;
+		const restored = windowRecovery.forgetIfVisible(key);
+		if (restored && Array.isArray(config.hiddenWindows)) {
+			config.hiddenWindows = config.hiddenWindows.filter(hwnd => recoveryWindowKey(hwnd) !== key);
+		}
+		return restored;
+	},
 	getHiddenWindowsCount: updateNotificationBadge,
 	clearProcessedExecutablesCache,
 	registerWindow,
@@ -1509,6 +1546,8 @@ module.exports = {
 	enableHideState,
 	enableHideStateForSelected,
 	markElevatedHidden,
+	prepareElevatedHide,
+	hasRecoveryRecord,
 	hasManagedWindows,
 	...processManager
 }

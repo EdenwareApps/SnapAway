@@ -191,3 +191,28 @@ build/appx/*
 # Saídas do node-gyp/CMake dos addons nativos (rebuild:native). Os binários usados em
 # runtime são gerados localmente e copiados para dist/ via copy:natives.
 src/*/build/
+
+# Local test data, native intermediates and Store validation
+/test-child-env.json
+/src/helper/SnapAwayHelper.obj
+/scripts/windows-sandbox/*.wsb
+/scripts/windows-sandbox/Store-Private-Flight-Checklist.md
+
+# Local test, diagnostic and release scripts
+/scripts/windows-sandbox/Run-Sandbox.ps1
+/scripts/test-window-fixture.ps1
+/scripts/test-live-ui-cycles.cjs
+/scripts/test-live-shortcut-cycles.ps1
+/scripts/test-live-shortcut-cycles.cjs
+/scripts/test-fixture-electron.js
+/scripts/test-elevated-fixture.ps1
+/scripts/sign.js
+/scripts/sign-win-unpacked.ps1
+/scripts/measure-snapaway-memory.ps1
+/scripts/launch-isolated-snapaway.cjs
+/scripts/launch-elevated-electron-fixture.ps1
+/scripts/cdp-inspect.js
+/scripts/cdp-eval.js
+scripts/test-session-shutdown.js
+scripts/test-window-recovery-electron.js
+scripts/test-window-recovery-electron.js
